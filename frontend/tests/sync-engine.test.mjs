@@ -393,3 +393,54 @@ describe('background pages', () => {
     assert.equal(player.paused, true);
   });
 });
+
+describe('while a seek is still loading', () => {
+  const state = (current_time, extra) => engine.onRoomState(video(current_time, extra), null);
+
+  /** Regression: someone else seeks, the room pauses for their buffering and
+   *  resumes while our own seek is loading — and we stayed paused until the
+   *  next heartbeat, up to 4s later. */
+  test('the room resuming is followed at once', () => {
+    player.time = 10;
+    engine.onRoomState(video(60, { paused: true }), 'someone-else');
+    assert.ok(player.paused);
+    player.seeking = true;
+    player.applied.length = 0;
+    state(60);
+    assert.deepEqual(player.applied, [{ currentTime: 60, paused: false, rate: 1 }]);
+  });
+
+  test('so is the room pausing', () => {
+    player.time = 60;
+    player.seeking = true;
+    state(12, { paused: true });
+    assert.deepEqual(player.applied, [{ currentTime: 60, paused: true, rate: 1 }], 'paused, but not moved');
+  });
+
+  test('the position is left alone', () => {
+    player.time = 60;
+    player.seeking = true;
+    state(12);
+    heartbeat(90);
+    assert.deepEqual(player.applied, []);
+  });
+
+  test('a player waiting for its data keeps waiting', () => {
+    player.time = 10;
+    player.buffered = [[0, 20]];
+    heartbeat(60); // out of reach: hold there, paused, and tell the room
+    assert.ok(player.paused);
+    player.seeking = true;
+    player.applied.length = 0;
+    state(60);
+    assert.deepEqual(player.applied, []);
+  });
+
+  test('a page in the background is not started', () => {
+    player.paused = true;
+    player.seeking = true;
+    document.visibilityState = 'hidden';
+    state(60);
+    assert.deepEqual(player.applied, []);
+  });
+});

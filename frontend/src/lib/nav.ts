@@ -4,15 +4,14 @@
 
 import { client } from '../client';
 import { useStore } from '../store';
+import { roomIdFromPath } from './url';
 
 /** Canonical path of the privacy policy; `/datenschutz` is an alias. */
 export const PRIVACY_PATH = '/privacy';
 const PRIVACY_PATHS = [PRIVACY_PATH, '/datenschutz'];
 
 export function roomIdFromUrl(): string | null {
-  // Hyphens included: registered custom slugs allow them.
-  const m = location.pathname.match(/^\/r\/([a-z0-9-]+)$/i);
-  return m ? m[1] : null;
+  return roomIdFromPath(location.pathname);
 }
 
 /** Point the store at whatever the current URL says. */

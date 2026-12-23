@@ -7,6 +7,7 @@
 // overlay on the player. The language choice is purely local to this viewer.
 
 import { useStore } from '../store';
+import { postJson } from './api';
 import type { Media } from '../types';
 import { cueTextAt, parseVtt, type Cue } from './vtt';
 
@@ -42,6 +43,7 @@ class CaptionsController {
     const s = useStore.getState();
     s.setCaptionTracks(null);
     s.setCaptionsLoading(false);
+    s.setCaptionsError(null);
     s.setCaptionLang(null);
     s.setCaptionText(null);
     // Re-apply the sticky language choice to the new video — quietly, since
@@ -50,7 +52,8 @@ class CaptionsController {
     if (pref) void this.select(pref, true);
   }
 
-  /** Fetch the available languages once per media (idempotent, race-safe). */
+  /** Fetch the available languages once per media (idempotent, race-safe). A
+   *  failed attempt is not kept, so opening the menu again tries again. */
   loadTracks(): Promise<void> {
     if (!this.tracksPromise) this.tracksPromise = this.doLoadTracks();
     return this.tracksPromise;
@@ -61,13 +64,21 @@ class CaptionsController {
     if (!src) return;
     const s = useStore.getState();
     s.setCaptionsLoading(true);
+    s.setCaptionsError(null);
+    const failed = (reason?: string) => {
+      this.tracksPromise = null;
+      useStore.getState().setCaptionTracks([]);
+      useStore.getState().setCaptionsError(reason || 'Subtitles could not be loaded — try again later.');
+    };
     try {
-      const res = await fetch(`/api/subtitles?url=${encodeURIComponent(src)}`);
-      const data = res.ok ? await res.json() : null;
+      const res = await fetch('/api/subtitles', postJson({ url: src }));
+      const data = await res.json().catch(() => null);
       if (this.source !== src) return;
-      useStore.getState().setCaptionTracks(Array.isArray(data?.tracks) ? data.tracks : []);
+      if (res.ok && Array.isArray(data?.tracks)) useStore.getState().setCaptionTracks(data.tracks);
+      // Only this status carries a reason written for viewers.
+      else failed(res.status === 503 ? data?.error : undefined);
     } catch {
-      if (this.source === src) useStore.getState().setCaptionTracks([]);
+      if (this.source === src) failed();
     } finally {
       if (this.source === src) useStore.getState().setCaptionsLoading(false);
     }
@@ -104,7 +115,9 @@ class CaptionsController {
       return;
     }
 
-    const cues = (await this.fetchCues(track.url)) ?? (await this.fetchCues(this.proxyUrl(src, lang)));
+    const cues =
+      (await this.fetchCues(track.url)) ??
+      (await this.fetchCues('/api/subtitles/track', postJson({ url: src, lang })));
     if (seq !== this.seq) return;
     if (!cues) {
       this.cues = [];
@@ -121,15 +134,11 @@ class CaptionsController {
     this.start();
   }
 
-  private proxyUrl(src: string, lang: string): string {
-    return `/api/subtitles/track?url=${encodeURIComponent(src)}&lang=${encodeURIComponent(lang)}`;
-  }
-
   /** One attempt at downloading + parsing a VTT; null on any failure so the
    *  caller can fall through (direct CDN fetch first, then our proxy). */
-  private async fetchCues(url: string): Promise<Cue[] | null> {
+  private async fetchCues(url: string, init?: RequestInit): Promise<Cue[] | null> {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, init);
       if (!res.ok) return null;
       const cues = parseVtt(await res.text());
       return cues.length ? cues : null;

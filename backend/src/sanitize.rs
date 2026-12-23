@@ -13,8 +13,11 @@
 /// generous -- 4x max_len -- so that tags and control characters stripped
 /// later cannot push legitimate input over the limit.
 pub fn sanitize_text(input: &str, max_len: usize) -> String {
-    let bounded: String = input.chars().take(max_len.saturating_mul(4)).collect();
-    let no_tags = strip_tags(&bounded);
+    let cap = max_len.saturating_mul(4);
+    let bounded: String = input.chars().take(cap).collect();
+    // The cap can cut a tag in half; its beginning is still markup, not text.
+    let was_cut = input.chars().nth(cap).is_some();
+    let no_tags = strip_tags(&bounded, was_cut);
     let cleaned: String = no_tags.chars().filter(|c| !is_control_like(*c)).collect();
     let trimmed = cleaned.trim();
     trimmed.chars().take(max_len).collect()
@@ -64,7 +67,9 @@ pub fn sanitize_client_id(input: &str) -> Option<String> {
 /// Reactions are short emoji (possibly multi-codepoint, e.g. ❤️). Strip markup
 /// and control chars and keep it tiny so it can't carry a wall of text.
 pub fn sanitize_reaction(input: &str) -> Option<String> {
-    let no_tags = strip_tags(input);
+    // Capped first, like sanitize_text: a frame can carry 64 KB.
+    let bounded: String = input.chars().take(64).collect();
+    let no_tags = strip_tags(&bounded, false);
     let cleaned: String = no_tags
         .chars()
         .filter(|c| !is_control_like(*c))
@@ -76,20 +81,49 @@ pub fn sanitize_reaction(input: &str) -> Option<String> {
     Some(trimmed.chars().take(8).collect())
 }
 
-/// Remove everything between `<` and the next `>` (inclusive), matching the
-/// legacy `/<[^>]*>/g` behaviour.
-fn strip_tags(input: &str) -> String {
+/// Remove markup: everything from a `<` that opens a tag to the next `>`.
+///
+/// A `<` opens a tag only when what follows could be one (a letter, `/`, `!`,
+/// `?`, or `>` right away) and a `>` does follow. It used to swallow everything
+/// after any `<`, so "I <3 this movie" reached the room as "I", and "<3" on its
+/// own never arrived. The client renders text as text, never as HTML, so what
+/// is left in cannot act as markup there.
+///
+/// `was_cut`: the input was truncated, so a tag still open at its end is
+/// removed too.
+fn strip_tags(input: &str, was_cut: bool) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
+    // Where each `<` that could still open a tag sits in `out`.
+    let mut opens: Vec<usize> = Vec::new();
+    let first_tag = |out: &str, opens: &[usize]| opens.iter().position(|&at| opens_tag(&out[at + 1..]));
     for c in input.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+        if c == '>' {
+            if let Some(i) = first_tag(&out, &opens) {
+                out.truncate(opens[i]);
+                // Any `<` before it stays a candidate: removing this tag may
+                // have just completed another one ("<<b>i>").
+                opens.truncate(i);
+                continue;
+            }
+            opens.clear();
+        } else if c == '<' {
+            opens.push(out.len());
+        }
+        out.push(c);
+    }
+    if was_cut {
+        if let Some(i) = first_tag(&out, &opens) {
+            out.truncate(opens[i]);
         }
     }
     out
+}
+
+/// Whether the text after a `<` (up to its `>`) makes it a tag.
+fn opens_tag(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
 }
 
 /// ASCII C0 controls (0x00–0x1F), DEL (0x7F), and the C1 range (0x80–0x9F).
@@ -135,5 +169,25 @@ mod tests {
         assert_eq!(sanitize_nickname("   ", 32), "guest");
         assert_eq!(sanitize_nickname("<>", 32), "guest");
         assert_eq!(sanitize_nickname("Ada", 32), "Ada");
+    }
+
+    /// Regression: any `<` swallowed the rest of the message.
+    #[test]
+    fn a_less_than_sign_is_not_a_tag() {
+        for text in ["I <3 this movie", "<3", "5 < 10 and 7 > 2", "a <- b -> c", ">_<", "a<b", "<3 <3 >"] {
+            assert_eq!(sanitize_chat(text, 500), text);
+        }
+    }
+
+    #[test]
+    fn tags_are_still_stripped() {
+        assert_eq!(sanitize_chat("<3 <b>bold</b> <3", 500), "<3 bold <3");
+        assert_eq!(sanitize_chat("a<br/>b<!-- c -->d", 500), "abd");
+        assert_eq!(sanitize_chat("<img src=x onerror=alert(1)>hi", 500), "hi");
+        // Removing the inner tag must not leave a new one behind.
+        for nested in ["<<b>script>x", "<scr<b>ipt>x", "<<<i>b>u>x"] {
+            let out = sanitize_chat(nested, 500);
+            assert!(!out.contains("<s") && !out.contains("<u") && !out.contains("<b"), "{nested} -> {out}");
+        }
     }
 }

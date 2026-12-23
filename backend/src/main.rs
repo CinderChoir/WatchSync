@@ -8,6 +8,7 @@
 mod auth;
 mod config;
 mod db;
+mod egress;
 mod http_limit;
 mod media;
 mod registry;
@@ -23,7 +24,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -34,7 +35,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 use config::{Config, CorsOrigin};
 use state::AppState;
-use ws::{spawn_heartbeat, ws_handler, SharedState};
+use ws::{reap_if_unused, spawn_heartbeat, ws_handler, SharedState};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -57,7 +58,15 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("failed to open database {:?}: {e}", config.database_path));
 
-    let state: SharedState = Arc::new(AppState::new(config, database));
+    // Playing media off the LAN was asked for: nothing to guard then.
+    let egress = if config.allow_private_urls {
+        None
+    } else {
+        let addr = egress::start().await;
+        Some(addr.unwrap_or_else(|e| panic!("failed to start the egress guard: {e}")))
+    };
+
+    let state: SharedState = Arc::new(AppState::new(config, database, egress));
     // Start the uptime clock at boot. `health` used to be the only place that
     // initialized it, so uptime read 0 on the first probe and undercounted
     // from then on.
@@ -65,6 +74,7 @@ async fn main() {
     let state_for_shutdown = state.clone();
     spawn_heartbeat(state.clone());
     auth::spawn_session_purge(state.clone());
+    http_limit::spawn_sweep(state.clone());
 
     let app = Router::new()
         .route("/api/health", get(health))
@@ -77,8 +87,10 @@ async fn main() {
         .route("/api/my/rooms", get(registry::list_rooms).post(registry::claim_room))
         .route("/api/my/rooms/check", get(registry::check_slug))
         .route("/api/my/rooms/:slug", axum::routing::delete(registry::release_room))
-        .route("/api/subtitles", get(subtitles_list))
-        .route("/api/subtitles/track", get(subtitles_track))
+        // POST although they only read: the video link goes in the body, because
+        // anything in the address ends up in the logs of every proxy on the way.
+        .route("/api/subtitles", post(subtitles_list))
+        .route("/api/subtitles/track", post(subtitles_track))
         // Dev/fallback static HLS. In production Nginx serves /api/streams/
         // straight off the shared RAM disk and this never runs (see nginx.conf).
         .route("/api/streams/:room/:file", get(serve_stream))
@@ -154,6 +166,7 @@ async fn create_room(
         )
             .into_response();
     };
+    reap_if_unused(state, id.clone());
     Json(json!({ "id": id, "hostToken": host_token })).into_response()
 }
 
@@ -214,6 +227,8 @@ async fn room_info(
     {
         return too_many_requests();
     }
+    // Room ids and claimed names are all lowercase; a typed link may not be.
+    let id = id.to_ascii_lowercase();
     {
         let rooms = state.rooms.read().await;
         if let Some(room) = rooms.get(&id) {
@@ -251,7 +266,7 @@ fn valid_forward_url(url: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct SubtitlesListQuery {
+struct SubtitlesListBody {
     url: String,
 }
 
@@ -263,7 +278,7 @@ async fn subtitles_list(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<SubtitlesListQuery>,
+    Json(q): Json<SubtitlesListBody>,
 ) -> impl IntoResponse {
     if !state
         .resolve_limiter
@@ -314,7 +329,7 @@ async fn subtitles_list(
 }
 
 #[derive(Deserialize)]
-struct SubtitlesTrackQuery {
+struct SubtitlesTrackBody {
     url: String,
     lang: String,
 }
@@ -326,7 +341,7 @@ async fn subtitles_track(
     State(state): State<SharedState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(q): Query<SubtitlesTrackQuery>,
+    Json(q): Json<SubtitlesTrackBody>,
 ) -> Response {
     if !state
         .resolve_limiter
@@ -372,17 +387,6 @@ async fn subtitles_track(
                 .unwrap_or("application/json")
                 .to_string();
             match resp.bytes().await {
-                Ok(body) if status.is_success() => (
-                    status,
-                    [
-                        (axum::http::header::CONTENT_TYPE, ctype),
-                        // The track for a given (video, lang) never changes;
-                        // let the browser cache re-selections for a while.
-                        (axum::http::header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-                    ],
-                    body,
-                )
-                    .into_response(),
                 Ok(body) => (
                     status,
                     [(axum::http::header::CONTENT_TYPE, ctype)],

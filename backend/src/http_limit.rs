@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::rate_limit::TokenBucket;
+use crate::ws::SharedState;
 
-/// Drop buckets untouched for this long once the map hits capacity, so idle IPs
-/// don't accumulate forever.
-const IDLE_TTL: Duration = Duration::from_secs(600);
+/// Forget keys untouched for this long. The privacy policy promises that IP
+/// addresses are gone at most ten minutes after the last request, so this plus
+/// SWEEP_INTERVAL has to stay within that.
+const IDLE_TTL: Duration = Duration::from_secs(9 * 60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Hard cap on tracked IPs; a sweep of idle entries runs before this is exceeded.
 const MAX_ENTRIES: usize = 100_000;
 
@@ -33,6 +36,12 @@ impl IpRateLimiter {
         }
     }
 
+    /// Drop every key not used within `max_idle`.
+    async fn forget_idle(&self, max_idle: Duration) {
+        let now = Instant::now();
+        self.inner.lock().await.retain(|_, (_, last)| now.duration_since(*last) < max_idle);
+    }
+
     /// Spend one token for `key` (a client IP). `true` when the action is allowed.
     pub async fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
@@ -45,5 +54,41 @@ impl IpRateLimiter {
             .or_insert_with(|| (TokenBucket::new(self.capacity, self.refill_per_sec), now));
         entry.1 = now;
         entry.0.take(1.0)
+    }
+}
+
+/// Expire idle keys in every limiter. This used to happen only once a map held
+/// 100,000 entries, which in practice kept each visitor's IP until a restart.
+pub fn spawn_sweep(state: SharedState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            for limiter in
+                [&state.room_limiter, &state.resolve_limiter, &state.auth_limiter, &state.login_limiter]
+            {
+                limiter.forget_idle(IDLE_TTL).await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_addresses_are_forgotten() {
+        let limiter = IpRateLimiter::new(1.0, 0.0);
+        assert!(limiter.allow("203.0.113.7").await);
+        assert!(!limiter.allow("203.0.113.7").await, "bucket spent");
+        limiter.forget_idle(IDLE_TTL).await;
+        assert_eq!(limiter.inner.lock().await.len(), 1, "still in use");
+        limiter.forget_idle(Duration::ZERO).await;
+        assert!(limiter.inner.lock().await.is_empty());
+    }
+
+    #[test]
+    fn expiry_keeps_the_privacy_promise() {
+        assert!(IDLE_TTL + SWEEP_INTERVAL <= Duration::from_secs(600));
     }
 }

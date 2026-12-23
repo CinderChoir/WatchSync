@@ -16,6 +16,7 @@
 //!      ffmpeg can never report ready/exit against a newer stream.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +27,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{oneshot, Mutex};
-use tokio::time::{sleep, Instant};
+use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 
 use crate::protocol::Media;
 use crate::state::AppState;
@@ -36,10 +37,15 @@ use crate::state::AppState;
 const PLAYLIST_NAME: &str = "index.m3u8";
 const SEGMENT_PATTERN: &str = "seg_%05d.ts";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How often a running stream's output is measured against its limit. ffmpeg
+/// remuxes as fast as the origin delivers, so this bounds the overshoot.
+const USAGE_INTERVAL: Duration = Duration::from_millis(500);
 /// ffmpeg stderr lines kept for the log. At `-loglevel warning` a healthy run
 /// prints nothing, and a failing one says why in its last few lines.
 const STDERR_TAIL_LINES: usize = 20;
 const STDERR_LINE_MAX: usize = 300;
+/// Protocols an input (and anything a playlist in it refers to) may use.
+const INPUT_PROTOCOLS: &str = "crypto,data,http,https,tcp,tls,httpproxy";
 
 /// The inputs ffmpeg should mux. Either a single combined source (direct file,
 /// HLS, or an already-muxed resolver result) or a separate video + audio pair.
@@ -73,8 +79,13 @@ pub struct StreamManager {
     dir: PathBuf,
     hls_segment_sec: u32,
     max_bytes: u64,
+    /// ffmpeg processes allowed to run at once, across all rooms.
+    max_streams: usize,
     audio_bitrate: String,
     ready_timeout: Duration,
+    /// The egress guard ffmpeg has to go through. `None` when private addresses
+    /// are allowed anyway (ALLOW_PRIVATE_URLS).
+    egress: Option<SocketAddr>,
     next_gen: AtomicU64,
     sessions: Mutex<HashMap<String, Session>>,
 }
@@ -86,13 +97,17 @@ impl StreamManager {
         audio_bitrate: String,
         ready_timeout_sec: u64,
         max_bytes: u64,
+        max_streams: usize,
+        egress: Option<SocketAddr>,
     ) -> Self {
         StreamManager {
             dir,
             hls_segment_sec: hls_segment_sec.max(1),
             max_bytes,
+            max_streams: max_streams.max(1),
             audio_bitrate,
             ready_timeout: Duration::from_secs(ready_timeout_sec.max(1)),
+            egress,
             next_gen: AtomicU64::new(0),
             sessions: Mutex::new(HashMap::new()),
         }
@@ -168,15 +183,26 @@ impl StreamManager {
             Ok(Err(e)) => {
                 drop(sessions);
                 tracing::error!("stream {room_id}: failed to create {room_dir:?}: {e}");
-                mark_error(&state, &room_id, generation).await;
+                mark_error(&state, &room_id, generation, None).await;
                 return;
             }
             Err(e) => {
                 drop(sessions);
                 tracing::error!("stream {room_id}: room dir reset task failed: {e}");
-                mark_error(&state, &room_id, generation).await;
+                mark_error(&state, &room_id, generation, None).await;
                 return;
             }
+        }
+
+        // `sessions` holds exactly the ffmpeg processes still running (a
+        // finished one is forgotten), so its size is the current load. Checked
+        // after the reset above, so a refused room still frees its old files.
+        if sessions.len() >= self.max_streams {
+            drop(sessions);
+            tracing::warn!("stream {room_id}: refused, {} streams already running", self.max_streams);
+            let reason = "The server is busy preparing other videos — try again in a few minutes.";
+            mark_error(&state, &room_id, generation, Some(reason.to_string())).await;
+            return;
         }
 
         let mut child = match cmd.spawn() {
@@ -184,7 +210,7 @@ impl StreamManager {
             Err(e) => {
                 drop(sessions);
                 tracing::error!("stream {room_id}: ffmpeg spawn failed: {e}");
-                mark_error(&state, &room_id, generation).await;
+                mark_error(&state, &room_id, generation, None).await;
                 return;
             }
         };
@@ -243,6 +269,19 @@ impl StreamManager {
         let _ = tokio::fs::remove_dir_all(&room_dir).await;
     }
 
+    /// Like `stop`, for a caller that has already let go of the rooms lock: does
+    /// nothing if a stream newer than `generation` has started in the meantime.
+    pub async fn release(&self, room_id: &str, generation: u64) {
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(room_id).is_some_and(|s| s.generation > generation) {
+            return;
+        }
+        if let Some(tx) = sessions.remove(room_id).and_then(|mut s| s.kill.take()) {
+            let _ = tx.send(());
+        }
+        let _ = tokio::fs::remove_dir_all(self.dir.join(room_id)).await;
+    }
+
     /// Drop the session record if it's still `generation` (called by the
     /// supervisor when ffmpeg exits on its own, e.g. EOF on a finite file).
     async fn forget(&self, room_id: &str, generation: u64) {
@@ -250,6 +289,22 @@ impl StreamManager {
         if sessions.get(room_id).map(|s| s.generation) == Some(generation) {
             sessions.remove(room_id);
         }
+    }
+
+    /// Kill `generation`'s ffmpeg if it still runs and delete its files, unless
+    /// a newer stream (or a `stop`) has already taken the room over. A failed
+    /// stream's output is unplayable, and on the shared RAM disk it would only
+    /// take space from the other rooms.
+    async fn discard(&self, room_id: &str, generation: u64) {
+        let mut sessions = self.sessions.lock().await;
+        if sessions.get(room_id).map(|s| s.generation) != Some(generation) {
+            return;
+        }
+        if let Some(tx) = sessions.remove(room_id).and_then(|mut s| s.kill.take()) {
+            let _ = tx.send(());
+        }
+        // Still under the lock, so a new stream cannot be writing here yet.
+        let _ = tokio::fs::remove_dir_all(self.dir.join(room_id)).await;
     }
 
     fn build_command(&self, room_dir: &Path, offset: f64, source: &StreamSource, live: bool) -> Command {
@@ -268,15 +323,14 @@ impl StreamManager {
             .arg("-hide_banner")
             .arg("-loglevel")
             .arg("warning")
-            // Pin the protocols ffmpeg may use. Inputs here are user-pasted or
-            // resolver-derived, and an .m3u8 can name arbitrary sub-resources;
-            // without this an attacker-authored playlist can reach `file:` and
-            // read the container filesystem back into the room's stream.
-            // `file` stays in the list because the HLS muxer writes segments
-            // through it; `crypto`/`data` are needed for encrypted HLS.
-            .arg("-protocol_whitelist")
-            .arg("file,crypto,data,http,https,tcp,tls,httpproxy")
             .arg("-y");
+
+        if let Some(guard) = self.egress {
+            // An environment variable rather than `-http_proxy`, because it also
+            // reaches what ffmpeg opens on its own: playlist entries, keys and
+            // redirects. `no_proxy` could punch holes into it.
+            cmd.env("http_proxy", format!("http://{guard}")).env_remove("no_proxy");
+        }
 
         add_input(&mut cmd, offset, &source.video_url, &source.video_headers);
         let separate = source.audio_url.is_some();
@@ -325,13 +379,9 @@ impl StreamManager {
                 .arg("-hls_flags")
                 .arg("independent_segments");
         }
-        // Per-room byte budget. The old comment called the RAM disk
-        // "size-capped", but the only cap was the whole shared volume
-        // (STREAMS_TMPFS_SIZE, default 2g) -- with an event playlist keeping
-        // every segment and no -fs/-t, one long high-bitrate video filled it
-        // and every OTHER room's ffmpeg then died with ENOSPC. -fs stops this
-        // room's writer at its own ceiling instead.
-        cmd.arg("-fs").arg(self.max_bytes.to_string());
+        // No `-fs` here: the HLS muxer writes its own files, so ffmpeg never
+        // sees a size to compare and ignores the option (a 5 MB limit let 47 MB
+        // through). `supervise` measures the directory instead.
         cmd.arg(PLAYLIST_NAME);
         cmd
     }
@@ -340,6 +390,13 @@ impl StreamManager {
 /// Append one input (its headers, reconnect flags, optional `-ss`, then `-i`).
 /// Order matters: all of these are *input* options and must precede `-i`.
 fn add_input(cmd: &mut Command, offset: f64, url: &str, headers: &[(String, String)]) {
+    // Pin the protocols this input may use: an .m3u8 can name arbitrary
+    // sub-resources, and it is written by whoever pasted the link. `file` must
+    // stay out — listing it let a remote playlist republish media files off
+    // this container's disk, such as another room's segments. This is an input
+    // option, so it has to be repeated per input, and it does not affect the
+    // HLS muxer writing its segments. `crypto`/`data` are for encrypted HLS.
+    cmd.arg("-protocol_whitelist").arg(INPUT_PROTOCOLS);
     if !headers.is_empty() {
         // ffmpeg wants CRLF-separated "Key: Value" lines in a single arg — so a
         // \r or \n inside a key or value injects extra headers into ffmpeg's
@@ -454,59 +511,169 @@ fn describe_tail(tail: &[String]) -> String {
     }
 }
 
-/// Owns the child: reaps it on natural exit, kills it on signal. The child is
-/// dropped at the end of this task, so `kill_on_drop` is the final backstop.
+/// Owns the child: reaps it on natural exit, kills it on signal or once its
+/// output outgrows the per-room limit. The child is dropped at the end of this
+/// task, so `kill_on_drop` is the final backstop.
 async fn supervise(
     mut child: Child,
-    kill_rx: oneshot::Receiver<()>,
+    mut kill_rx: oneshot::Receiver<()>,
     stderr_tail: Option<tokio::task::JoinHandle<Vec<String>>>,
     room_dir: PathBuf,
     state: Arc<AppState>,
     room_id: String,
     generation: u64,
 ) {
-    tokio::select! {
-        _ = kill_rx => {
-            // Explicit, awaited kill (per the lifecycle contract).
-            let _ = child.kill().await;
-        }
-        status = child.wait() => {
-            // The pipe closes with the child, so this finishes promptly.
-            let tail = match stderr_tail {
-                Some(handle) => handle.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            match status {
-                // A clean exit on a finite source means the event playlist is
-                // now a complete VOD — if the files are really there. On a full
-                // streams volume ffmpeg's HLS muxer writes empty segments and an
-                // empty playlist, says nothing at -loglevel warning, and still
-                // exits 0; the room then sat on a frozen player with no error.
-                Ok(s) if s.success() => {
-                    let dir = room_dir.clone();
-                    let verdict = tokio::task::spawn_blocking(move || check_output(&dir))
-                        .await
-                        .unwrap_or_else(|e| Err(format!("its output could not be checked ({e})")));
-                    if let Err(why) = verdict {
-                        tracing::warn!(
-                            "stream {room_id}: ffmpeg exited cleanly but {why} — is the streams \
-                             volume full? (raise STREAMS_TMPFS_SIZE){}",
-                            describe_tail(&tail)
-                        );
-                        mark_error(&state, &room_id, generation).await;
-                    }
-                }
-                Ok(s) => {
-                    tracing::warn!("stream {room_id}: ffmpeg exited {s}{}", describe_tail(&tail));
-                    mark_error(&state, &room_id, generation).await;
-                }
-                Err(e) => {
-                    tracing::warn!("stream {room_id}: waiting on ffmpeg failed: {e}");
-                    mark_error(&state, &room_id, generation).await;
+    let max_bytes = state.streams.max_bytes;
+    let mut measure = interval(USAGE_INTERVAL);
+    measure.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let status = loop {
+        tokio::select! {
+            _ = &mut kill_rx => {
+                // Explicit, awaited kill (per the lifecycle contract).
+                let _ = child.kill().await;
+                return;
+            }
+            status = child.wait() => break status,
+            _ = measure.tick() => {
+                if let Err(overrun) = measure_output(&room_dir, max_bytes).await {
+                    let _ = child.kill().await;
+                    tracing::warn!("stream {room_id}: stopped, {}", overrun.log_line(max_bytes));
+                    fail(&state, &room_id, generation, Some(overrun.user_message(max_bytes))).await;
+                    return;
                 }
             }
-            state.streams.forget(&room_id, generation).await;
         }
+    };
+
+    // The pipe closes with the child, so this finishes promptly.
+    let tail = match stderr_tail {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    match status {
+        // A clean exit on a finite source means the event playlist is now a
+        // complete VOD — if the files are really there. On a full streams
+        // volume ffmpeg's HLS muxer writes empty segments and an empty
+        // playlist, says nothing at -loglevel warning, and still exits 0; the
+        // room then sat on a frozen player with no error.
+        Ok(s) if s.success() => {
+            let dir = room_dir.clone();
+            let verdict = tokio::task::spawn_blocking(move || check_output(&dir))
+                .await
+                .unwrap_or_else(|e| Err(format!("its output could not be checked ({e})")));
+            if let Err(why) = verdict {
+                tracing::warn!(
+                    "stream {room_id}: ffmpeg exited cleanly but {why} — is the streams \
+                     volume full? (raise STREAMS_TMPFS_SIZE){}",
+                    describe_tail(&tail)
+                );
+                let reason = Overrun::DiskFull.user_message(max_bytes);
+                fail(&state, &room_id, generation, Some(reason)).await;
+            } else if let Err(overrun) = measure_output(&room_dir, max_bytes).await {
+                // A short burst can finish between two measurements. Same
+                // answer as if it had been caught, not one that depends on
+                // how fast the origin was.
+                tracing::warn!("stream {room_id}: discarded, {}", overrun.log_line(max_bytes));
+                fail(&state, &room_id, generation, Some(overrun.user_message(max_bytes))).await;
+            }
+        }
+        Ok(s) => {
+            tracing::warn!("stream {room_id}: ffmpeg exited {s}{}", describe_tail(&tail));
+            fail(&state, &room_id, generation, None).await;
+        }
+        Err(e) => {
+            tracing::warn!("stream {room_id}: waiting on ffmpeg failed: {e}");
+            fail(&state, &room_id, generation, None).await;
+        }
+    }
+    state.streams.forget(&room_id, generation).await;
+}
+
+/// Why a running stream has to be stopped.
+#[derive(Debug, PartialEq)]
+enum Overrun {
+    /// Its own output passed STREAM_MAX_BYTES.
+    TooLarge,
+    /// The shared streams volume has no room left.
+    DiskFull,
+}
+
+impl Overrun {
+    fn user_message(&self, max_bytes: u64) -> String {
+        match self {
+            Overrun::TooLarge => {
+                format!("This video is too large for this server (limit {}).", human_size(max_bytes))
+            }
+            Overrun::DiskFull => {
+                "The server's video storage is full — try again once another room has finished.".to_string()
+            }
+        }
+    }
+
+    fn log_line(&self, max_bytes: u64) -> String {
+        match self {
+            Overrun::TooLarge => {
+                format!("output passed STREAM_MAX_BYTES ({})", human_size(max_bytes))
+            }
+            Overrun::DiskFull => {
+                "the streams volume is full (raise STREAMS_TMPFS_SIZE and SERVER_MEM_LIMIT)".to_string()
+            }
+        }
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib >= 1024.0 {
+        format!("{:.1} GB", mib / 1024.0)
+    } else {
+        format!("{mib:.0} MB")
+    }
+}
+
+/// `check_usage` on the blocking pool: an event playlist can hold thousands of
+/// segments to stat.
+async fn measure_output(room_dir: &Path, max_bytes: u64) -> Result<(), Overrun> {
+    let dir = room_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || check_usage(&dir, max_bytes))
+        .await
+        .unwrap_or(Ok(()))
+}
+
+/// Whether a stream may keep writing. A segment that is empty although a later
+/// one exists is what a full volume looks like from here: ffmpeg's HLS muxer
+/// ignores the failed writes and carries on. (The newest may be empty simply
+/// because nothing has been flushed to it yet.)
+fn check_usage(room_dir: &Path, max_bytes: u64) -> Result<(), Overrun> {
+    // Not there yet, or already wiped by a stop: nothing to judge.
+    let Ok(entries) = std::fs::read_dir(room_dir) else { return Ok(()) };
+    let mut total = 0u64;
+    let mut empty = 0usize;
+    // Compared by length first: past seg_99999 the numbers grow a digit.
+    let mut newest: Option<(usize, String, u64)> = None;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        total += meta.len();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("seg_") {
+            continue;
+        }
+        if meta.len() == 0 {
+            empty += 1;
+        }
+        let candidate = (name.len(), name, meta.len());
+        if newest.as_ref().is_none_or(|n| candidate > *n) {
+            newest = Some(candidate);
+        }
+    }
+    let newest_empty = newest.is_some_and(|(_, _, len)| len == 0);
+    if total > max_bytes {
+        Err(Overrun::TooLarge)
+    } else if empty > usize::from(newest_empty) {
+        Err(Overrun::DiskFull)
+    } else {
+        Ok(())
     }
 }
 
@@ -556,8 +723,10 @@ async fn poll_ready(
             _ => return,
         }
         if Instant::now() >= deadline {
+            // Stop it too: left running, ffmpeg went on filling the RAM disk for
+            // a stream nobody was going to be shown.
             tracing::warn!("stream {room_id}: no playlist within {timeout:?}");
-            mark_error(&state, &room_id, generation).await;
+            fail(&state, &room_id, generation, None).await;
             return;
         }
         sleep(POLL_INTERVAL).await;
@@ -582,10 +751,17 @@ async fn mark_ready(state: &AppState, room_id: &str, generation: u64) {
     }
 }
 
-async fn mark_error(state: &AppState, room_id: &str, generation: u64) {
+/// Report a stream as failed, then free what it still holds. In that order, so
+/// viewers drop the player before its segments start answering 404.
+async fn fail(state: &AppState, room_id: &str, generation: u64, reason: Option<String>) {
+    mark_error(state, room_id, generation, reason).await;
+    state.streams.discard(room_id, generation).await;
+}
+
+async fn mark_error(state: &AppState, room_id: &str, generation: u64, reason: Option<String>) {
     let mut rooms = state.rooms.write().await;
     if let Some(room) = rooms.get_mut(room_id) {
-        if room.mark_stream_error(generation) {
+        if room.mark_stream_error(generation, reason) {
             room.broadcast_state(None);
         }
     }
@@ -839,5 +1015,105 @@ mod tests {
         assert!(has_control_chars("tab\there"));
         assert!(!has_control_chars("Mozilla/5.0 (X11; Linux x86_64)"));
         assert!(!has_control_chars("https://www.youtube.com/"));
+    }
+
+    /// Regression: `-fs` was meant to be this limit, and ffmpeg ignores it for
+    /// HLS output, so nothing bounded a room's stream.
+    #[test]
+    fn output_past_the_limit_is_too_large() {
+        let dir = scratch_dir("limit");
+        assert_eq!(check_usage(&dir, 10), Ok(()), "nothing written yet");
+        std::fs::write(dir.join("seg_00000.ts"), [0u8; 6]).unwrap();
+        assert_eq!(check_usage(&dir, 10), Ok(()));
+        std::fs::write(dir.join("seg_00001.ts"), [0u8; 6]).unwrap();
+        assert_eq!(check_usage(&dir, 10), Err(Overrun::TooLarge));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(check_usage(&dir, 10), Ok(()), "already wiped");
+    }
+
+    #[test]
+    fn an_empty_segment_behind_the_newest_means_a_full_disk() {
+        let dir = scratch_dir("enospc");
+        std::fs::write(dir.join("seg_99998.ts"), b"x").unwrap();
+        std::fs::write(dir.join("seg_99999.ts"), b"").unwrap();
+        assert_eq!(check_usage(&dir, 100), Ok(()), "the newest is just not flushed yet");
+        std::fs::write(dir.join("seg_100000.ts"), b"").unwrap();
+        assert_eq!(check_usage(&dir, 100), Err(Overrun::DiskFull));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_limit_is_named_in_the_error() {
+        assert_eq!(
+            Overrun::TooLarge.user_message(1536 * 1024 * 1024),
+            "This video is too large for this server (limit 1.5 GB)."
+        );
+        assert_eq!(human_size(20 * 1024 * 1024), "20 MB");
+    }
+
+    /// Regression: the whitelist named `file`, which let a remote playlist read
+    /// media files off this container. It also has to cover every input.
+    #[test]
+    fn no_input_may_read_local_files() {
+        let manager = StreamManager::new(PathBuf::from("/tmp"), 4, "192k".into(), 30, 1, 1, None);
+        let source = StreamSource {
+            video_url: "https://a.example/v.m3u8".into(),
+            video_headers: Vec::new(),
+            audio_url: Some("https://a.example/a.m3u8".into()),
+            audio_headers: Vec::new(),
+        };
+        let cmd = manager.build_command(Path::new("/tmp"), 0.0, &source, false);
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_str().unwrap()).collect();
+        let mut allowed = None;
+        let mut inputs = 0;
+        for pair in args.windows(2) {
+            match pair[0] {
+                "-protocol_whitelist" => allowed = Some(pair[1]),
+                "-i" => {
+                    let list = allowed.take().expect("each input has its own whitelist");
+                    assert!(!list.split(',').any(|p| p == "file"), "{list}");
+                    inputs += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(inputs, 2);
+    }
+
+    #[test]
+    fn ffmpeg_goes_through_the_egress_guard() {
+        let guard: SocketAddr = "127.0.0.1:4567".parse().unwrap();
+        let source = StreamSource::single("https://a.example/v.m3u8".into(), Vec::new());
+        let env = |egress| {
+            let m = StreamManager::new(PathBuf::from("/tmp"), 4, "192k".into(), 30, 1, 1, egress);
+            let cmd = m.build_command(Path::new("/tmp"), 0.0, &source, false);
+            let vars: HashMap<_, _> = cmd
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap().to_string(), v.map(|v| v.to_str().unwrap().to_string())))
+                .collect();
+            vars
+        };
+        let guarded = env(Some(guard));
+        assert_eq!(guarded["http_proxy"].as_deref(), Some("http://127.0.0.1:4567"));
+        assert_eq!(guarded["no_proxy"], None, "explicitly removed");
+        assert!(env(None).is_empty());
+    }
+
+    /// The reaper lets go of the rooms lock before freeing files; whoever comes
+    /// back in that moment must not lose their new stream to it.
+    #[tokio::test]
+    async fn release_leaves_a_newer_stream_alone() {
+        let root = scratch_dir("release");
+        let m = StreamManager::new(root.clone(), 4, "192k".into(), 30, 1, 1, None);
+        std::fs::create_dir_all(root.join("room")).unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        m.sessions.lock().await.insert("room".into(), Session { generation: 2, kill: Some(tx) });
+
+        m.release("room", 1).await;
+        assert!(root.join("room").exists() && rx.try_recv().is_err());
+        m.release("room", 2).await;
+        assert!(!root.join("room").exists() && rx.try_recv().is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

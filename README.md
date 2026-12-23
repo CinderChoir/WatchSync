@@ -24,7 +24,7 @@ A self-hosted "watch together" web app. Create a room, share the link, and watch
 - **Picture-in-Picture** for direct/HLS video, plus a light/dark theme toggle
 - **Keyboard shortcuts** — Space/K (play/pause), ←/→ (±5s), J/L (±10s), F (fullscreen), M (mute); `?` lists them in the room
 - **Resync button** + live ping indicator in the topbar
-- **Persistent room** toggle (host) — prevents the empty-room auto-reap
+- **Persistent room** toggle (host) — prevents the empty-room auto-reap; the video waits where the last viewer left it
 - **Hardened** — per-seat secret tokens (a public `client_id` can't hijack a seat or host status); rate limits on chat and reactions plus a global flood guard; per-connection throttling of expensive intents (change video, queue add); per-IP limits on room creation, subtitles, and register/login, plus a per-username login limiter; Nginx edge rate limits in front of all of it; HTML/control-character stripping; an SSRF guard on pasted URLs; strict CSP and security headers; containers with dropped capabilities, `no-new-privileges`, and memory/CPU/PID limits; graceful shutdown
 
 ## Supported media
@@ -152,7 +152,7 @@ The client and server are deployed as a pair (the client's Nginx config proxies 
 
 Set variables in `.env` (Docker Compose) or in the stack's **Environment variables** (Portainer). Anything you don't set uses the built-in default. [.env.example](.env.example) lists the variables from the tables below with their defaults (all but the collapsed advanced section). The server and resolver read them at startup, so a change only needs `docker compose up -d` (Portainer: **Update the stack**), no image rebuild.
 
-`PUBLIC_ORIGIN` and `STREAMS_TMPFS_SIZE` are read by [docker-compose.yml](docker-compose.yml) itself; everything else is passed through to the containers. The defaults live in [backend/src/config.rs](backend/src/config.rs) and [resolver/app.py](resolver/app.py).
+`PUBLIC_ORIGIN`, `STREAMS_TMPFS_SIZE` and `SERVER_MEM_LIMIT` are read by [docker-compose.yml](docker-compose.yml) itself; everything else is passed through to the containers. The defaults live in [backend/src/config.rs](backend/src/config.rs) and [resolver/app.py](resolver/app.py).
 
 **Basics**
 
@@ -169,7 +169,9 @@ Set variables in `.env` (Docker Compose) or in the stack's **Environment variabl
 | Variable | Default | Purpose |
 |---|---|---|
 | `STREAMS_TMPFS_SIZE` | `2g` | Size of the RAM-backed `watchsync-streams` volume shared by all rooms. A proxied video stays on it in full while its room lives, so size it for your longest/highest-bitrate files. Only applied when the volume is created — see [Troubleshooting](#troubleshooting) to resize |
-| `STREAM_MAX_BYTES` | `1073741824` (1 GiB) | Per-room ceiling on ffmpeg's output, so one long, high-bitrate video can't fill the shared volume and break every other room's stream. A stream that hits it ends early |
+| `SERVER_MEM_LIMIT` | `3g` | Memory limit of the server container. Files on the streams volume count toward it, so keep it at least 1 GB above `STREAMS_TMPFS_SIZE` — otherwise the kernel kills ffmpeg before the volume is full |
+| `STREAM_MAX_BYTES` | `1610612736` (1.5 GiB) | Per-room limit on the size of a stream, so one long, high-bitrate video can't fill the shared volume and break every other room's stream. That is about 35 minutes at 6 Mbit/s or 2 hours at 1.8 Mbit/s. A video that passes it is stopped with "too large for this server" |
+| `MAX_STREAMS` | `8` | How many videos ffmpeg may prepare at once, across all rooms. Live streams count for as long as they run; other videos only until they are fully loaded |
 | `HLS_SEGMENT_SEC` | `4` | Target HLS segment length |
 | `STREAM_AUDIO_BITRATE` | `192k` | AAC bitrate for the transcoded audio track |
 | `STREAM_READY_TIMEOUT_SEC` | `30` | How long to wait for ffmpeg's first playable playlist before flagging the stream as failed |
@@ -207,7 +209,7 @@ Set variables in `.env` (Docker Compose) or in the stack's **Environment variabl
 | `BODY_CACHE_MAX_BYTES` | `25165824` (24 MiB) | Cache for fetched subtitle bodies |
 | `RESOLVER_MAX_CONCURRENT` | `4` | Parallel yt-dlp extractions |
 | `RESOLVER_SLOT_WAIT` | `20` | How long a request waits for a free slot before the resolver answers 503 "busy", seconds |
-| `RESOLVER_LOG` | `1` | Access + failure log to stdout; `0` silences it (the access log contains full media URLs — see [Privacy policy](#privacy-policy-gdpr--dsgvo)) |
+| `RESOLVER_LOG` | `1` | Access + failure log to stdout; `0` silences it. Links are reduced to their host |
 
 <details>
 <summary><b>Fixed by the compose file, and advanced server settings</b></summary>
@@ -299,14 +301,15 @@ Bump `POT_PLUGIN_VERSION` (same Dockerfile) and the `brainicism/bgutil-ytdlp-pot
 
 Separate audio/video pairs and auth-header-protected CDN URLs are no longer limitations: the server-side ffmpeg proxy merges the pair and replays yt-dlp's request headers.
 
-**Security note:** pasted URLs are fetched **server-side** (yt-dlp in the resolver, ffmpeg in the server) — an inherent SSRF surface. Both services therefore refuse URLs whose host resolves to a private, loopback, link-local, or otherwise internal address. If you *want* to play media from your LAN (Jellyfin, a NAS, …), set `ALLOW_PRIVATE_URLS=true` — only do that on an instance you don't expose to strangers. Redirects that ffmpeg or yt-dlp follow after the initial check are not re-validated, so treat the guard as a strong default, not a sandbox. The resolver itself stays internal (no published port, no edge route).
+**Security note:** pasted URLs are fetched **server-side** (yt-dlp in the resolver, ffmpeg in the server) — an inherent SSRF surface. Both services therefore refuse URLs whose host resolves to a private, loopback, link-local, or otherwise internal address. If you *want* to play media from your LAN (Jellyfin, a NAS, …), set `ALLOW_PRIVATE_URLS=true` — only do that on an instance you don't expose to strangers. ffmpeg additionally reaches the network only through a small guard inside the server ([egress.rs](backend/src/egress.rs)), which checks every address it connects to — playlist entries, keys and redirects included. Redirects that yt-dlp follows inside the resolver are not re-validated, so treat the guard as a strong default, not a sandbox. The resolver itself stays internal (no published port, no edge route).
 
 ### YouTube subtitles
 
 YouTube serves its **embedded** player a reduced caption dataset: the uploaded tracks are there, but the auto-translate catalog (`translationLanguages`, ~156 languages on youtube.com) is only sent to the watch page. That's why languages "disappear" in any site that embeds YouTube. WatchSync works around it app-side:
 
-- `GET /api/subtitles?url=…` → the resolver extracts **every** available track (uploaded / auto-generated / auto-translated) from watch-page data and returns one entry per language, including a direct CORS-enabled `timedtext` URL.
-- YouTube rejects **auto-translated** (`tlang=`) caption requests without BotGuard attestation (429). The `watchsync-bgutil` sidecar mints "PO tokens" that the resolver attaches to every caption URL, so the client's CC menu (top-right of the player) can fetch the chosen track as WebVTT **directly in the viewer's browser**. The `GET /api/subtitles/track?url=…&lang=…` server proxy is the fallback — fully reliable for uploaded/auto-generated tracks, best-effort (retried, then cached for an hour) for translated ones, since YouTube heavily throttles translation requests from server/datacenter IPs regardless of tokens.
+- `POST /api/subtitles` with `{ url }` → the resolver extracts **every** available track (uploaded / auto-generated / auto-translated) from watch-page data and returns one entry per language, including a direct CORS-enabled `timedtext` URL.
+- YouTube rejects **auto-translated** (`tlang=`) caption requests without BotGuard attestation (429). The `watchsync-bgutil` sidecar mints "PO tokens" that the resolver attaches to every caption URL, so the client's CC menu (top-right of the player) can fetch the chosen track as WebVTT **directly in the viewer's browser**. The `POST /api/subtitles/track` server proxy (`{ url, lang }`) is the fallback — fully reliable for uploaded/auto-generated tracks, best-effort (retried, then cached for an hour) for translated ones, since YouTube heavily throttles translation requests from server/datacenter IPs regardless of tokens.
+- YouTube refuses some lookups from server addresses altogether ("Sign in to confirm you're not a bot"). The CC menu then says so instead of "No subtitles available"; trying again later can help.
 - Cues render as an overlay above the iframe; the language choice is per-viewer (not synced) and remembered across videos. Track metadata is cached in the resolver for 15 minutes (`SUBS_CACHE_TTL`).
 - To disable: set `POT_PROVIDER_URL=` (empty), then delete the `watchsync-bgutil` service and the resolver's `depends_on:` block that waits for it. Listing still works, but translated tracks will usually be rejected by YouTube.
 
@@ -341,9 +344,9 @@ password hashes, the `ws_session` cookie, per-IP rate-limit buckets, and the one
 
 Also bump `LAST_UPDATED` in [Privacy.tsx](frontend/src/components/Privacy.tsx) whenever the notice changes.
 
-> **Logs.** The resolver's access log (on by default) records each request line, which includes
-> the full media URL being resolved. If that doesn't match what your notice promises, set
-> `RESOLVER_LOG=0`. The server's own ffmpeg log lines keep only the host.
+> **Logs.** The notice promises that video links stay in memory, so no container logs them: the
+> resolver and the server reduce links to their host, and the browser sends them in request
+> bodies, never in an address that a web server or reverse proxy would write down.
 
 > **Note on YouTube.** The IFrame API is *not* in `index.html`. `YouTubePlayer` injects it the
 > first time a YouTube video is actually played, and queue thumbnails for YouTube items come from
@@ -361,7 +364,9 @@ Also bump `LAST_UPDATED` in [Privacy.tsx](frontend/src/components/Privacy.tsx) w
 
 **WebSocket fails / chat doesn't work but the page loads** — enable **Websockets Support** on your proxy host for this domain. Also note the server rejects socket upgrades from origins outside `PUBLIC_ORIGIN` — make sure it matches the URL in the browser exactly (scheme included, no trailing path).
 
-**Non-YouTube videos stuck on "Preparing stream…" or failing to load** — check that the `watchsync-streams` volume is mounted in *both* `watchsync-server` and `watchsync-client` (`docker inspect <container> --format '{{json .Mounts}}'`). Then check `docker logs watchsync-server`: a failed ffmpeg run is logged with the tail of what ffmpeg said (URLs reduced to their host), e.g. `HTTP error 403 Forbidden` from the origin. `ffmpeg exited cleanly but … is empty — is the streams volume full?` means exactly that: several long films share the volume, and ffmpeg quietly writes empty files once it is full — raise `STREAMS_TMPFS_SIZE`.
+**Non-YouTube videos stuck on "Preparing stream…" or failing to load** — check that the `watchsync-streams` volume is mounted in *both* `watchsync-server` and `watchsync-client` (`docker inspect <container> --format '{{json .Mounts}}'`). Then check `docker logs watchsync-server`: a failed ffmpeg run is logged with the tail of what ffmpeg said (URLs reduced to their host), e.g. `HTTP error 403 Forbidden` from the origin. `ffmpeg exited cleanly but … is empty — is the streams volume full?` means exactly that: several long films share the volume, and ffmpeg quietly writes empty files once it is full — raise `STREAMS_TMPFS_SIZE` and `SERVER_MEM_LIMIT`. `ffmpeg exited signal: 9 (SIGKILL)` usually means the container ran out of memory: `SERVER_MEM_LIMIT` is too close to `STREAMS_TMPFS_SIZE`.
+
+**"This video is too large for this server"** — the stream passed `STREAM_MAX_BYTES`. A video stays in memory in full while its room plays it, so for longer films raise three settings together, for example for films up to 5 GB: `STREAM_MAX_BYTES=5368709120`, `STREAMS_TMPFS_SIZE=6g`, `SERVER_MEM_LIMIT=7g`. Then recreate the volume as described next.
 
 **`STREAMS_TMPFS_SIZE` change has no effect** — the size is fixed when the volume is first created. Remove the volume so it's recreated with the new size. It only holds stream scratch data, and rooms live in memory, so they reset on any restart anyway:
 
@@ -403,7 +408,7 @@ You need a stable Rust toolchain (the Docker image builds with 1.90) and Node 22
 ```bash
 (cd backend && cargo test && cargo clippy --all-targets)          # room state, CORS, URL/IP guards
 (cd frontend && npm test && npm run typecheck && npm run lint)   # sync engine, player adapters, helpers
-python3 -m unittest discover -s resolver -v                      # resolver SSRF gate (yt-dlp is stubbed)
+python3 -m unittest discover -s resolver -v                      # resolver SSRF gate, log redaction (yt-dlp is stubbed)
 ```
 
 `npm test` runs the TypeScript sources directly through Node's built-in type stripping, so the frontend code must stay free of syntax that needs compiling (enums, parameter properties, namespaces). `erasableSyntaxOnly` in [tsconfig.json](frontend/tsconfig.json) makes `npm run typecheck` enforce that.
@@ -476,6 +481,7 @@ backend/                 Rust sync server
     state.rs             Room / User / VideoState + the in-memory store
     ws.rs                WebSocket loop, intent dispatch, heartbeat, lifecycle
     stream.rs            per-room ffmpeg → HLS proxy (spawn/supervise/teardown)
+    egress.rs            loopback proxy ffmpeg connects through; blocks private addresses
     media.rs             URL classification, SSRF guard, YouTube oEmbed titles
     auth.rs              optional accounts: register/login/logout/me, sessions
     registry.rs          persistent custom room slugs (claim/list/release)
@@ -496,14 +502,14 @@ frontend/                React + Vite client
                          create it before going live
     lib/                 socket, identity, API wrappers, captions/VTT, sound,
                          router (nav.ts), chat timestamps, URL helpers
-  tests/                 node:test suites (sync engine, players, timestamps, URLs)
+  tests/                 node:test suites (sync engine, players, chat, captions, timestamps, URLs)
   Dockerfile             multi-stage → Nginx serving the build
   nginx.conf             SPA, /ws + /api reverse proxy, HLS files, edge rate limits
   security-headers.conf  CSP + security headers, included in every nginx location
 resolver/                yt-dlp resolver sidecar (Python; internal-only)
   app.py                 /resolve (video+audio URLs, headers, title),
                          /subtitles/list + /subtitles/get, /healthz
-  test_app.py            SSRF-gate tests (yt-dlp is stubbed)
+  test_app.py            SSRF-gate, log-redaction and subtitle tests (yt-dlp is stubbed)
   Dockerfile             python:3.12-slim + pinned yt-dlp + bgutil PO-token plugin
 docker-compose.yml       the stack: client on the external `proxy` network, the
                          rest on a private network, plus the `watchsync-streams`

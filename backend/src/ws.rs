@@ -19,6 +19,14 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Outbound queue depth per connection. Bounded on purpose — see `connection`.
 const OUT_QUEUE_DEPTH: usize = 256;
+/// A socket that sends nothing for this long is dead. Any browser answers our
+/// 20s WebSocket ping by itself, so this is three missed answers. Without it, a
+/// client that vanished without closing (network lost, laptop asleep) stayed
+/// "online" until TCP gave up, and could hold the room paused meanwhile.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a room nobody has joined yet is kept. Far longer than an emptied
+/// one: its creator may send the link around first and join later.
+const UNUSED_ROOM_TTL: Duration = Duration::from_secs(60 * 60);
 use tokio::time::{interval, sleep, timeout};
 
 use crate::config::{Config, CorsOrigin};
@@ -189,8 +197,9 @@ async fn connection(socket: WebSocket, state: SharedState, user: Option<AuthedUs
 
     loop {
         tokio::select! {
-            incoming = stream.next() => {
-                let Some(Ok(msg)) = incoming else { break };
+            incoming = timeout(READ_IDLE_TIMEOUT, stream.next()) => {
+                // Timed out, closed, or failed: either way this socket is done.
+                let Ok(Some(Ok(msg))) = incoming else { break };
                 match msg {
                     Message::Text(text) => {
                         if let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) {
@@ -269,7 +278,9 @@ impl Conn {
             } => self.on_queue_add(url, title, is_live).await,
             ClientMsg::QueueRemove { index } => self.on_queue_remove(index).await,
             ClientMsg::QueueMove { from, to } => self.on_queue_move(from, to).await,
-            ClientMsg::QueueSkip { ended_media } => self.on_queue_skip(ended_media).await,
+            ClientMsg::QueueSkip { ended_media, ended_play } => {
+                self.on_queue_skip(ended_media, ended_play).await
+            }
             ClientMsg::QueuePlay { index } => self.on_queue_play(index).await,
             ClientMsg::KickUser { client_id } => self.on_moderate(client_id, false).await,
             ClientMsg::BanUser { client_id } => self.on_moderate(client_id, true).await,
@@ -303,7 +314,8 @@ impl Conn {
                 error: "Too many join attempts — slow down".to_string(),
             });
         }
-        let room_id = room_id.trim().to_string();
+        // Room ids and claimed names are all lowercase; a typed link may not be.
+        let room_id = room_id.trim().to_ascii_lowercase();
         // A socket that already holds a seat must release it before taking
         // another. Without this, every join_room minted an ADDITIONAL User
         // (claim_seat hands out a fresh `g-…` id when the requested one is
@@ -387,6 +399,7 @@ impl Conn {
         room.connections.insert(
             self.conn_id.clone(),
             ConnHandle {
+                client_id: client_id.clone(),
                 out: self.out.clone(),
                 kill: self.kill_tx.take(),
             },
@@ -418,6 +431,8 @@ impl Conn {
                 .unwrap_or_else(|| "someone".to_string());
             room.system_message(format!("{nick} joined"), history_limit);
         }
+        // An empty persistent room gave its stream up; whoever comes back needs it.
+        let restart = room.media_without_stream().map(|media| arm_stream(&self.state, room, media));
         room.broadcast_state(Some(self.conn_id.clone()));
 
         self.send(ServerMsg::Joined {
@@ -433,6 +448,10 @@ impl Conn {
                 color: u.color.clone(),
             }),
         });
+        drop(rooms);
+        if let Some((generation, offset, media)) = restart {
+            start_proxy_stream(self.state.clone(), room_id, media, generation, offset);
+        }
     }
 
     async fn on_change_video(&mut self, url: String, title: Option<String>, is_live: Option<bool>) {
@@ -460,7 +479,7 @@ impl Conn {
 
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        if !room.is_host(&client_id) && room.locked {
+        if !room.may_control(&client_id) {
             return self.send(err("Locked"));
         }
         let nick = nick_of(room, &client_id);
@@ -511,7 +530,7 @@ impl Conn {
         let allowed = self.cfg().allowed_rates.clone();
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        if room.video.media.is_none() || (!room.is_host(&client_id) && room.locked) {
+        if room.video.media.is_none() || !room.may_control(&client_id) {
             return;
         }
         if room.set_rate(rate, &allowed) {
@@ -566,7 +585,7 @@ impl Conn {
 
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        if !room.is_host(&client_id) && room.locked {
+        if !room.may_control(&client_id) {
             return self.send(err("Locked"));
         }
         if !room.enqueue(media.clone(), max_queue) {
@@ -595,7 +614,7 @@ impl Conn {
         .await;
     }
 
-    async fn on_queue_skip(&mut self, ended_media: Option<String>) {
+    async fn on_queue_skip(&mut self, ended_media: Option<String>, ended_play: Option<u64>) {
         // A skip can spawn ffmpeg for the next item. Auto-advance skips (one
         // per viewer at the end of every video) fit easily; only a manual
         // flood hears about it.
@@ -611,7 +630,7 @@ impl Conn {
         let history_limit = self.cfg().chat_history_limit;
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        if !room.is_host(&client_id) && room.locked {
+        if !room.may_control(&client_id) {
             return;
         }
         // Auto-advance idempotency: an `ended`-driven skip names the media that
@@ -620,7 +639,9 @@ impl Conn {
         // the same video would skip N items at once.
         if let Some(src) = &ended_media {
             let current = room.video.media.as_ref().map(|m| m.source.as_str());
-            if current != Some(src.as_str()) {
+            // The link alone is not enough when the same video is queued twice in
+            // a row: the second viewer's `ended` would match the new play too.
+            if current != Some(src.as_str()) || ended_play.is_some_and(|play| play != room.plays) {
                 return;
             }
         }
@@ -654,7 +675,7 @@ impl Conn {
         let history_limit = self.cfg().chat_history_limit;
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        if !room.is_host(&client_id) && room.locked {
+        if !room.may_control(&client_id) {
             return self.send(err("Locked"));
         }
         let Some(next) = room.dequeue_at(index) else { return };
@@ -719,15 +740,16 @@ impl Conn {
         }
         let Some(user) = room.users.get(&target) else { return };
         let nick = user.nickname.clone();
-        let target_conn = user.conn_id.clone();
 
-        // Notify then force-close the target's live connection (if any).
+        // Notify then force-close every socket the target has open. Closing only
+        // the one that owns the seat left a second tab connected, from where a
+        // banned user kept chatting and pausing the video.
         let reason = if ban {
             "You were banned by the host"
         } else {
             "You were removed by the host"
         };
-        if let Some(handle) = room.connections.get_mut(&target_conn) {
+        for handle in room.connections.values_mut().filter(|h| h.client_id == target) {
             // try_send, not send: tokio's `send` is async, and the future it
             // returned used to be dropped unpolled, so this frame was never
             // queued at all. The kicked client saw only a dropped socket,
@@ -806,10 +828,9 @@ impl Conn {
         let ts = now_ms();
         let mut rooms = self.state.rooms.write().await;
         let Some(room) = rooms.get_mut(&room_id) else { return };
-        let (nickname, color) = match room.users.get(&client_id) {
-            Some(u) => (u.nickname.clone(), Some(u.color.clone())),
-            None => ("guest".to_string(), None),
-        };
+        // No seat, no voice: this socket's user was just removed.
+        let Some(user) = room.users.get(&client_id) else { return };
+        let (nickname, color) = (user.nickname.clone(), Some(user.color.clone()));
         room.push_chat(
             ChatEntry {
                 kind: "chat",
@@ -839,10 +860,9 @@ impl Conn {
         let Some(emoji) = sanitize_reaction(&emoji) else { return };
         let rooms = self.state.rooms.read().await;
         let Some(room) = rooms.get(&room_id) else { return };
-        let (nickname, color) = match room.users.get(&client_id) {
-            Some(u) => (u.nickname.clone(), Some(u.color.clone())),
-            None => ("guest".to_string(), None),
-        };
+        // No seat, no voice: this socket's user was just removed.
+        let Some(user) = room.users.get(&client_id) else { return };
+        let (nickname, color) = (user.nickname.clone(), Some(user.color.clone()));
         room.broadcast(&ServerMsg::Reaction {
             emoji,
             nickname,
@@ -885,7 +905,7 @@ impl Conn {
         let Some(room) = rooms.get_mut(&room_id) else { return };
         // Lock gate applies to all callers; media requirements (if any) are
         // checked inside the closure since they differ per intent.
-        if !room.is_host(&client_id) && room.locked {
+        if !room.may_control(&client_id) {
             return;
         }
         f(room, self.conn_id.clone());
@@ -980,6 +1000,10 @@ impl Conn {
             _ => return,
         }
 
+        if room.pass_seat_to_other_tab(&client_id) {
+            room.broadcast_state(None);
+            return;
+        }
         room.mark_disconnected(&client_id);
         room.broadcast_state(None); // others immediately see the seat grey out
         drop(rooms);
@@ -1035,14 +1059,20 @@ fn install_media(
         room.clear_stream();
         None
     } else {
-        let generation = state.streams.next_generation();
-        // Always mux the whole source from its start as a growing VOD (offset 0).
-        // Seeks are handled client-side, so ffmpeg is spawned once per media and
-        // never respawned mid-playback. (A `?t=` deep-link start is applied as a
-        // client-side seek via the room's initial `current_time`.)
-        room.begin_stream(generation, 0.0);
-        Some((generation, 0.0, media))
+        Some(arm_stream(state, room, media))
     }
+}
+
+/// Record a fresh proxy-stream generation for `media` on the room. The caller
+/// starts it (`start_proxy_stream`) once the rooms lock is released.
+fn arm_stream(state: &AppState, room: &mut crate::state::Room, media: Media) -> (u64, f64, Media) {
+    let generation = state.streams.next_generation();
+    // Always mux the whole source from its start as a growing VOD (offset 0).
+    // Seeks are handled client-side, so ffmpeg is spawned once per media and
+    // never respawned mid-playback. (A `?t=` deep-link start is applied as a
+    // client-side seek via the room's initial `current_time`.)
+    room.begin_stream(generation, 0.0);
+    (generation, 0.0, media)
 }
 
 /// Background: resolve a non-YouTube source (separate video+audio via the yt-dlp
@@ -1090,7 +1120,7 @@ fn start_proxy_stream(
                 tracing::warn!("stream {room_id}: source prep failed: {e}");
                 let mut rooms = state.rooms.write().await;
                 if let Some(room) = rooms.get_mut(&room_id) {
-                    if room.mark_stream_error(generation) {
+                    if room.mark_stream_error(generation, None) {
                         room.broadcast_state(None);
                     }
                 }
@@ -1123,30 +1153,51 @@ fn schedule_leave(state: SharedState, room_id: String, client_id: String) {
             }
         }
         room.reconcile_auto_pause();
+        if room.users.is_empty() {
+            room.hold_while_empty();
+        }
 
         if room.live_user_count() == 0 {
+            let seen = room.last_join;
             drop(rooms);
-            schedule_reap(state, room_id);
+            let ttl = Duration::from_millis(state.config.empty_room_ttl_ms);
+            schedule_reap(state, room_id, seen, ttl);
         } else {
             room.broadcast_state(None);
         }
     });
 }
 
-/// Reap an empty, non-persistent room after the TTL, killing its ffmpeg and
-/// wiping its RAM-disk directory.
-fn schedule_reap(state: SharedState, room_id: String) {
-    let ttl = Duration::from_millis(state.config.empty_room_ttl_ms);
+/// Clean up a new room if nobody ever joins it. Nothing used to, so such rooms
+/// piled up until the server restarted or hit MAX_ROOMS.
+pub fn reap_if_unused(state: SharedState, room_id: String) {
+    schedule_reap(state, room_id, 0, UNUSED_ROOM_TTL);
+}
+
+/// After `ttl`, clean up a room that is still empty: remove it, or — if it is
+/// persistent — only free its stream (the next to join gets a new one).
+///
+/// `seen` is the room's `last_join` as of now. Any join since then means a later
+/// timer is responsible. Without that check, the timer of an earlier absence
+/// could delete a room seconds after its viewer had left for the second time.
+fn schedule_reap(state: SharedState, room_id: String, seen: u64, ttl: Duration) {
     tokio::spawn(async move {
         sleep(ttl).await;
         let mut rooms = state.rooms.write().await;
-        let reap =
-            matches!(rooms.get(&room_id), Some(room) if room.live_user_count() == 0 && !room.persistent);
-        if reap {
+        let Some(room) = rooms.get_mut(&room_id) else { return };
+        if room.live_user_count() > 0 || room.last_join != seen {
+            return;
+        }
+        let generation = room.stream_generation();
+        if room.persistent {
+            room.clear_stream();
+        } else {
             rooms.remove(&room_id);
-            drop(rooms);
-            // Free the ffmpeg child + reclaim the RAM disk.
-            state.streams.stop(&room_id).await;
+        }
+        drop(rooms);
+        // Free the ffmpeg child + reclaim the RAM disk.
+        if let Some(generation) = generation {
+            state.streams.release(&room_id, generation).await;
         }
     });
 }
@@ -1188,7 +1239,9 @@ mod tests {
             .await
             .expect("in-memory sqlite");
         sqlx::migrate!("./migrations").run(&db).await.expect("migrations");
-        Arc::new(AppState::new(Config::from_env(), db))
+        // Short timers, so the lifecycle tests can wait for them.
+        let config = Config { reconnect_grace_ms: 40, empty_room_ttl_ms: 200, ..Config::from_env() };
+        Arc::new(AppState::new(config, db, None))
     }
 
     /// A connection driven directly through `Conn::handle`, with its outbound
@@ -1361,7 +1414,7 @@ mod tests {
         let (room, _) = state.create_room().await.unwrap();
         let mut host = Client::join(&state, &room, "host-0001").await;
         host.send(youtube("aaaaaaaaaaa")).await;
-        host.send(ClientMsg::QueueSkip { ended_media: None }).await;
+        host.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
         for i in 0..200 {
             let rate = if i % 2 == 0 { 1.5 } else { 1.0 };
             host.send(ClientMsg::SetRate { rate }).await;
@@ -1406,5 +1459,221 @@ mod tests {
         state.rooms.write().await.get_mut("movie-night").unwrap().remove_user("owner-001");
         let _later = Client::join_as(&state, "movie-night", "owner-001", Some(account), None).await;
         assert!(state.rooms.read().await["movie-night"].is_host("owner-001"));
+    }
+
+    /// A second tab of the same browser: same client id, same seat secret.
+    async fn second_tab(state: &SharedState, room: &str, id: &str, first: &mut Client) -> Client {
+        let seat = of_type(&first.frames(), "joined")[0]["seat_token"].as_str().unwrap().to_string();
+        Client::join_as(state, room, id, None, Some(seat)).await
+    }
+
+    /// Regression: only the newest tab was closed, and the banned user carried
+    /// on from the other one — chatting as "guest" and pausing the video.
+    #[tokio::test]
+    async fn a_ban_closes_every_tab_and_silences_them() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut host = Client::join(&state, &room, "host-0001").await;
+        host.send(youtube("aaaaaaaaaaa")).await;
+        host.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
+        let mut tab1 = Client::join(&state, &room, "guest-001").await;
+        let mut tab2 = second_tab(&state, &room, "guest-001", &mut tab1).await;
+
+        host.send(ClientMsg::BanUser { client_id: "guest-001".into() }).await;
+        for tab in [&mut tab1, &mut tab2] {
+            assert_eq!(of_type(&tab.frames(), "kicked").len(), 1);
+            assert!(tab.kill_rx.try_recv().is_ok(), "every socket is force-closed");
+        }
+
+        // Messages that were already on their way when the ban landed.
+        host.frames();
+        tab1.send(ClientMsg::ChatMessage { text: "still here".into() }).await;
+        tab1.send(ClientMsg::Reaction { emoji: "x".into() }).await;
+        tab1.send(ClientMsg::PlayPause { paused: true, current_time: None }).await;
+        tab1.send(youtube("bbbbbbbbbbb")).await;
+        assert!(host.frames().is_empty(), "a removed user reaches nobody");
+        let rooms = state.rooms.read().await;
+        assert!(!rooms[&room].video.paused && rooms[&room].queue.is_empty());
+    }
+
+    /// Regression: closing a duplicate tab counted as leaving, though the first
+    /// tab was still open; alone in the room, it was then deleted under them.
+    #[tokio::test]
+    async fn closing_one_of_two_tabs_keeps_the_seat() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut tab1 = Client::join(&state, &room, "alice-001").await;
+        let mut tab2 = second_tab(&state, &room, "alice-001", &mut tab1).await;
+
+        tab2.conn.cleanup().await;
+        {
+            let rooms = state.rooms.read().await;
+            let r = &rooms[&room];
+            assert_eq!(r.live_user_count(), 1);
+            assert!(r.is_host("alice-001"));
+            assert_eq!(r.users["alice-001"].conn_id, tab1.conn.conn_id);
+        }
+        tab1.conn.cleanup().await;
+        assert_eq!(state.rooms.read().await[&room].live_user_count(), 0, "now they left");
+    }
+
+    /// A tab that closes while buffering must not leave the room waiting for it.
+    #[tokio::test]
+    async fn a_closed_tab_stops_holding_the_room() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut tab1 = Client::join(&state, &room, "alice-001").await;
+        tab1.send(youtube("aaaaaaaaaaa")).await;
+        tab1.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
+        let mut tab2 = second_tab(&state, &room, "alice-001", &mut tab1).await;
+        tab2.send(ClientMsg::BufferingStart).await;
+        assert!(state.rooms.read().await[&room].video.paused);
+        tab2.conn.cleanup().await;
+        assert!(!state.rooms.read().await[&room].video.paused);
+    }
+
+    #[tokio::test]
+    async fn chat_keeps_a_heart() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut host = Client::join(&state, &room, "host-0001").await;
+        host.send(ClientMsg::ChatMessage { text: "I <3 this movie".into() }).await;
+        assert_eq!(of_type(&host.frames(), "chat_message")[0]["text"], "I <3 this movie");
+    }
+
+    async fn exists(state: &SharedState, room: &str) -> bool {
+        state.rooms.read().await.contains_key(room)
+    }
+
+    /// Regression: the timer started when a viewer first left also ran out for
+    /// their second absence, and deleted the room right after they were gone.
+    #[tokio::test]
+    async fn an_old_timer_does_not_delete_the_room_early() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        alice.conn.cleanup().await; // timer runs out at 40 + 200 ms
+        sleep(Duration::from_millis(150)).await;
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        sleep(Duration::from_millis(50)).await;
+        alice.conn.cleanup().await; // the one that counts: 200 + 40 + 200 ms
+        sleep(Duration::from_millis(120)).await;
+        assert!(exists(&state, &room).await, "left 120 ms ago");
+        sleep(Duration::from_millis(250)).await;
+        assert!(!exists(&state, &room).await, "and cleaned up in the end");
+    }
+
+    #[tokio::test]
+    async fn a_room_nobody_joins_is_cleaned_up() {
+        let state = test_state().await;
+        let (unused, _) = state.create_room().await.unwrap();
+        let (used, _) = state.create_room().await.unwrap();
+        let _alice = Client::join(&state, &used, "alice-001").await;
+        for room in [&unused, &used] {
+            schedule_reap(state.clone(), room.clone(), 0, Duration::from_millis(30));
+        }
+        sleep(Duration::from_millis(100)).await;
+        assert!(!exists(&state, &unused).await);
+        assert!(exists(&state, &used).await);
+    }
+
+    /// Regression: the clock of an empty persistent room ran on, hours past the
+    /// end of the video by the time somebody came back.
+    #[tokio::test]
+    async fn a_persistent_room_waits_where_it_was_left() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        alice.send(ClientMsg::SetPersistent { persistent: true }).await;
+        alice.send(youtube("aaaaaaaaaaa")).await;
+        alice.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
+        alice.send(ClientMsg::Seek { current_time: 100.0 }).await;
+        alice.conn.cleanup().await;
+        sleep(Duration::from_millis(400)).await;
+        {
+            let rooms = state.rooms.read().await;
+            assert!(rooms[&room].video.paused, "nobody is watching");
+            assert!((rooms[&room].compute_live_time() - 100.0).abs() < 0.03);
+        }
+        let _bob = Client::join(&state, &room, "bob-00001").await;
+        let rooms = state.rooms.read().await;
+        assert!(!rooms[&room].video.paused, "picks up where it was left");
+        assert!((rooms[&room].compute_live_time() - 100.0).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn a_deliberate_pause_survives_an_empty_room() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        alice.send(youtube("aaaaaaaaaaa")).await;
+        alice.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
+        alice.send(ClientMsg::PlayPause { paused: true, current_time: Some(5.0) }).await;
+        alice.conn.cleanup().await;
+        sleep(Duration::from_millis(80)).await;
+        let _back = Client::join(&state, &room, "alice-001").await;
+        assert!(state.rooms.read().await[&room].video.paused);
+    }
+
+    /// An empty persistent room must not sit on RAM and an ffmpeg slot forever.
+    #[tokio::test]
+    async fn an_empty_persistent_room_gives_up_its_stream_and_gets_it_back() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        alice.send(ClientMsg::SetPersistent { persistent: true }).await;
+        let first = {
+            let mut rooms = state.rooms.write().await;
+            let r = rooms.get_mut(&room).unwrap();
+            // An address that fails the guard, so no ffmpeg is needed here.
+            let media = detect_media("http://127.0.0.1/film.mp4", &Default::default()).unwrap();
+            let (generation, ..) = install_media(&state, r, media).unwrap();
+            r.mark_stream_ready(generation);
+            generation
+        };
+        alice.conn.cleanup().await;
+        sleep(Duration::from_millis(400)).await;
+        {
+            let rooms = state.rooms.read().await;
+            assert!(rooms[&room].video.stream.is_none(), "released");
+            assert!(rooms[&room].video.media.is_some(), "but not forgotten");
+        }
+        let mut bob = Client::join(&state, &room, "bob-00001").await;
+        let joined = of_type(&bob.frames(), "joined")[0].clone();
+        assert_eq!(joined["snapshot"]["video"]["stream"]["ready"], false, "being prepared again");
+        assert!(state.rooms.read().await[&room].stream_generation() > Some(first));
+    }
+
+    /// Regression: with the same video queued twice in a row, the second viewer
+    /// to reach the end skipped the repeat as well.
+    #[tokio::test]
+    async fn the_same_video_twice_is_played_twice() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room, "alice-001").await;
+        let mut bob = Client::join(&state, &room, "bob-00001").await;
+        for id in ["aaaaaaaaaaa", "aaaaaaaaaaa", "bbbbbbbbbbb"] {
+            alice.send(youtube(id)).await;
+        }
+        alice.send(ClientMsg::QueueSkip { ended_media: None, ended_play: None }).await;
+        let play = of_type(&bob.frames(), "room_state").last().unwrap()["snapshot"]["video"]["play_id"].as_u64();
+        assert!(play.is_some());
+        let ended = || ClientMsg::QueueSkip {
+            ended_media: Some("https://www.youtube.com/watch?v=aaaaaaaaaaa".into()),
+            ended_play: play,
+        };
+        alice.send(ended()).await;
+        bob.send(ended()).await;
+        let rooms = state.rooms.read().await;
+        assert_eq!(rooms[&room].video.media.as_ref().unwrap().id.as_deref(), Some("aaaaaaaaaaa"));
+        assert_eq!(rooms[&room].queue.len(), 1, "the next video is still queued");
+    }
+
+    #[tokio::test]
+    async fn room_links_are_not_case_sensitive() {
+        let state = test_state().await;
+        let (room, _) = state.create_room().await.unwrap();
+        let mut alice = Client::join(&state, &room.to_uppercase(), "alice-001").await;
+        assert_eq!(of_type(&alice.frames(), "joined").len(), 1);
     }
 }

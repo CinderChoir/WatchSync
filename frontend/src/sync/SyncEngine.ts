@@ -66,6 +66,8 @@ export class SyncEngine {
   /** Source of the media currently loaded, tagged onto the auto-advance skip so
    *  the server can ignore duplicate `ended` skips from other viewers. */
   private mediaSource: string | null = null;
+  /** Which play of it this is; the same video can be queued twice in a row. */
+  private playId: number | undefined;
   private lastLocalChange = 0;
   // Buffering as the server sees it. Two things can hold the room for us: the
   // player reporting a stall, and the engine finding the room's position out of
@@ -112,9 +114,10 @@ export class SyncEngine {
     this.live = live;
   }
 
-  /** Record the current media's source, tagged onto the auto-advance skip. */
-  setMediaSource(source: string | null) {
+  /** Record the current media's source and play, tagged onto the auto-advance skip. */
+  setMediaSource(source: string | null, playId?: number) {
     this.mediaSource = source;
+    this.playId = playId;
   }
 
   /** Content-second the local stream timeline starts at (proxy `-ss` offset).
@@ -250,7 +253,7 @@ export class SyncEngine {
     // finished so the server advances the queue only once (see on_queue_skip).
     ev.addEventListener('ended', () => {
       if (!current()) return;
-      this.send({ type: 'queue_skip', ended_media: this.mediaSource ?? undefined });
+      this.send({ type: 'queue_skip', ended_media: this.mediaSource ?? undefined, ended_play: this.playId });
     });
   }
 
@@ -289,10 +292,8 @@ export class SyncEngine {
   }
 
   /** Seek the room from the UI rather than from the player's own controls (a
-   *  chat timestamp). Sent as intent directly — a seek made through the
-   *  player API is not reliably reported by every adapter (YouTube raises no
-   *  event for one made while paused) — and applied as our own, so the player
-   *  does not echo it back as a second seek. */
+   *  chat timestamp). Sent as intent directly and applied as our own, so the
+   *  player does not echo it back as a second seek. */
   jumpTo(contentTime: number): boolean {
     const player = this.player;
     if (!player || this.live || !Number.isFinite(contentTime) || contentTime < 0) return false;
@@ -319,8 +320,11 @@ export class SyncEngine {
     const player = this.player;
     if (!player) return;
     if (this.inLocalGrace()) return;
-    if (player.isSeeking()) return;
     const rate = rawRate || 1;
+    if (player.isSeeking()) {
+      this.followWhileSeeking(player, paused, rate);
+      return;
+    }
     const target =
       this.toStreamTime(contentTime) + (paused ? 0 : (this.latencyMs / 1000) * rate);
     const settled = this.driftTolerance * NUDGE_RELEASE;
@@ -413,6 +417,18 @@ export class SyncEngine {
       return;
     }
     this.seekTo(target, false, rate);
+  }
+
+  /** Mid-seek the position says nothing, but whether to play still counts. The
+   *  room usually pauses while one viewer's seek loads and resumes right after,
+   *  just when the others are still loading theirs. Ignoring that left them
+   *  paused until the next heartbeat, and seconds behind from then on. */
+  private followWhileSeeking(player: Player, paused: boolean, rate: number) {
+    // Waiting for data at the room's position: that hold ends by itself.
+    if (this.starved || player.isPaused() === paused) return;
+    if (!paused && pageHidden()) return;
+    this.endNudge(rate);
+    player.applyState({ currentTime: player.getTime(), paused, rate });
   }
 
   private cooledDown() {

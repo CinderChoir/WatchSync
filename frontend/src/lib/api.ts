@@ -11,7 +11,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
-function postJson(payload: unknown): RequestInit {
+export function postJson(payload: unknown): RequestInit {
   return {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

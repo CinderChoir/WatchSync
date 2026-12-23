@@ -12,6 +12,7 @@ export default function VideoPlayer() {
   const ytRef = useRef<HTMLDivElement>(null);
 
   const media = useStore((s) => s.media);
+  const playId = useStore((s) => s.playId);
   const locked = useStore((s) => s.locked);
   const isHost = useStore((s) => s.isHost);
   const lockedForViewer = locked && !isHost;
@@ -42,7 +43,7 @@ export default function VideoPlayer() {
   // `client` and `reconcilePlayer` are stable singletons, hence the disable.
   useEffect(() => {
     client.reconcilePlayer();
-  }, [media?.source, media?.kind, streamPath, streamReady, streamError, streamOffset]);
+  }, [media?.source, media?.kind, playId, streamPath, streamReady, streamError, streamOffset]);
 
   // Re-apply control lock to the live player.
   useEffect(() => {

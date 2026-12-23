@@ -2,6 +2,7 @@
 // it via `useStore.getState()`; React components read from it with selectors.
 
 import { create } from 'zustand';
+import { MAX_CHAT_ITEMS } from './lib/chat';
 import type { Account, ChatItem, FloatingReaction, Media, StreamView, SubtitleTrack, UserView } from './types';
 
 export type View = 'landing' | 'nickname' | 'room' | 'privacy';
@@ -36,6 +37,8 @@ interface StoreState {
   users: UserView[];
   queue: Media[];
   media: Media | null;
+  /** Which play of `media` this is (VideoView.play_id). */
+  playId: number;
   /** Proxy stream for the current media (non-YouTube), or null. */
   stream: StreamView | null;
   rate: number;
@@ -57,6 +60,8 @@ interface StoreState {
   /** App-level subtitles for the current (YouTube) media — local per viewer. */
   captionTracks: SubtitleTrack[] | null; // null until fetched for this media
   captionsLoading: boolean;
+  /** Why the languages could not be fetched, or null. */
+  captionsError: string | null;
   captionLang: string | null;
   captionText: string | null;
 
@@ -74,7 +79,7 @@ interface StoreState {
   setConnected: (c: boolean) => void;
   setAccount: (a: Account | null) => void;
   setAuthOpen: (open: boolean) => void;
-  patchRoom: (p: Partial<Pick<StoreState, 'isHost' | 'locked' | 'persistent' | 'registered' | 'users' | 'queue' | 'media' | 'stream' | 'rate'>>) => void;
+  patchRoom: (p: Partial<Pick<StoreState, 'isHost' | 'locked' | 'persistent' | 'registered' | 'users' | 'queue' | 'media' | 'playId' | 'stream' | 'rate'>>) => void;
   setConfig: (allowedRates: number[], maxQueueLength: number) => void;
 
   addChat: (item: ChatItem) => void;
@@ -87,6 +92,7 @@ interface StoreState {
 
   setCaptionTracks: (tracks: SubtitleTrack[] | null) => void;
   setCaptionsLoading: (loading: boolean) => void;
+  setCaptionsError: (error: string | null) => void;
   setCaptionLang: (lang: string | null) => void;
   setCaptionText: (text: string | null) => void;
 
@@ -123,6 +129,7 @@ export const useStore = create<StoreState>((set) => ({
   users: [],
   queue: [],
   media: null,
+  playId: 0,
   stream: null,
   rate: initialRate,
   allowedRates: [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2],
@@ -142,6 +149,7 @@ export const useStore = create<StoreState>((set) => ({
 
   captionTracks: null,
   captionsLoading: false,
+  captionsError: null,
   captionLang: null,
   captionText: null,
 
@@ -159,7 +167,7 @@ export const useStore = create<StoreState>((set) => ({
   patchRoom: (p) => set(p),
   setConfig: (allowedRates, maxQueueLength) => set({ allowedRates, maxQueueLength }),
 
-  addChat: (item) => set((s) => ({ chat: [...s.chat, item].slice(-300) })),
+  addChat: (item) => set((s) => ({ chat: [...s.chat, item].slice(-MAX_CHAT_ITEMS) })),
   setChat: (chat) => set({ chat }),
   setTyper: (clientId, nickname) =>
     set((s) => {
@@ -180,6 +188,7 @@ export const useStore = create<StoreState>((set) => ({
 
   setCaptionTracks: (captionTracks) => set({ captionTracks }),
   setCaptionsLoading: (captionsLoading) => set({ captionsLoading }),
+  setCaptionsError: (captionsError) => set({ captionsError }),
   setCaptionLang: (captionLang) => set({ captionLang }),
   setCaptionText: (captionText) => set({ captionText }),
 
@@ -217,6 +226,7 @@ export const useStore = create<StoreState>((set) => ({
       users: [],
       queue: [],
       media: null,
+      playId: 0,
       stream: null,
       rate: initialRate,
       chat: [],
@@ -225,6 +235,7 @@ export const useStore = create<StoreState>((set) => ({
       reactions: [],
       captionTracks: null,
       captionsLoading: false,
+      captionsError: null,
       captionLang: null,
       captionText: null,
       autoplayBlocked: false,

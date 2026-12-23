@@ -220,25 +220,27 @@ fn percent_decode(s: &str) -> String {
 /// any private/loopback/link-local/CGNAT/multicast answer all return `false` —
 /// user-pasted URLs are fetched by ffmpeg/yt-dlp from inside the Docker
 /// network, so this is the SSRF gate (see `Config::allow_private_urls`).
-/// Redirects issued *after* this check are out of scope.
+/// This is the early, friendly refusal; what ffmpeg contacts after it (redirects,
+/// playlist entries) is checked connection by connection in `egress.rs`.
 pub async fn is_public_target(raw_url: &str) -> bool {
     let Ok(url) = Url::parse(raw_url) else { return false };
     let Some(host) = url.host_str() else { return false };
     let port = url.port_or_known_default().unwrap_or(443);
-    let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
-        return false;
-    };
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        if !ip_is_public(addr.ip()) {
-            return false;
-        }
-    }
-    any
+    resolve_checked(host, port, ip_is_public).await.is_some()
 }
 
-fn ip_is_public(ip: std::net::IpAddr) -> bool {
+/// The addresses `host` resolves to, provided every one of them is `allowed`.
+/// `None` if one is not, or if there are none.
+pub async fn resolve_checked(
+    host: &str,
+    port: u16,
+    allowed: fn(std::net::IpAddr) -> bool,
+) -> Option<Vec<std::net::SocketAddr>> {
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await.ok()?.collect();
+    (!addrs.is_empty() && addrs.iter().all(|a| allowed(a.ip()))).then_some(addrs)
+}
+
+pub fn ip_is_public(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => ipv4_is_public(v4),
         std::net::IpAddr::V6(v6) => {

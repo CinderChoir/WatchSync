@@ -16,6 +16,7 @@ use crate::stream::StreamManager;
 use axum::extract::ws::Message;
 use nanoid::nanoid;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{oneshot, Mutex, RwLock};
@@ -87,6 +88,9 @@ pub struct User {
 /// A live WebSocket connection registered in a room: its outbound sink plus a
 /// one-shot to force-close it (used by kick/ban). The kill sender is taken once.
 pub struct ConnHandle {
+    /// The seat this socket belongs to. Several sockets share one seat when the
+    /// same browser has the room open in more than one tab.
+    pub client_id: String,
     pub out: Sender<Message>,
     pub kill: Option<oneshot::Sender<()>>,
 }
@@ -105,6 +109,8 @@ pub struct StreamInfo {
     pub offset: f64,
     pub ready: bool,
     pub error: bool,
+    /// Shown to viewers with the error, when the cause is known.
+    pub error_message: Option<String>,
 }
 
 pub struct VideoState {
@@ -175,7 +181,18 @@ pub struct Room {
     pub connections: HashMap<String, ConnHandle>,
     /// Next `User::seq` to hand out.
     next_seq: u64,
+    /// Videos started so far; the current one's `play_id`.
+    pub plays: u64,
+    /// Identifies the latest join, 0 before the first. A cleanup timer compares
+    /// it to see whether anyone has been here since it was set.
+    pub last_join: u64,
+    /// Playback position when the last connected viewer left.
+    left_at: Option<f64>,
 }
+
+/// Source of `Room::last_join`: unique across rooms, so a timer set for one
+/// instance of a registered room can never match a later one.
+static JOINS: AtomicU64 = AtomicU64::new(0);
 
 impl Room {
     fn new() -> Self {
@@ -210,6 +227,9 @@ impl Room {
             created_at: Instant::now(),
             connections: HashMap::new(),
             next_seq: 0,
+            plays: 0,
+            last_join: 0,
+            left_at: None,
         }
     }
 
@@ -217,13 +237,16 @@ impl Room {
         self.users.values().filter(|u| !u.disconnected).count()
     }
 
-    /// Extrapolated live playback position.
+    /// Extrapolated live playback position. It stands still until the proxy
+    /// stream can be played: nobody can watch before that, and a clock that ran
+    /// anyway made every such video start as far in as it took to prepare.
     pub fn compute_live_time(&self) -> f64 {
         let v = &self.video;
         if v.media.is_none() {
             return 0.0;
         }
-        if v.paused {
+        let preparing = v.stream.as_ref().is_some_and(|s| !s.ready);
+        if v.paused || preparing {
             return v.current_time;
         }
         v.current_time + v.last_update.elapsed().as_secs_f64() * v.rate.max(0.0)
@@ -258,6 +281,7 @@ impl Room {
                 paused: self.video.paused,
                 rate: self.video.rate.max(0.0),
                 server_time: now_ms(),
+                play_id: self.plays,
                 stream: self.video.stream.as_ref().map(|s| StreamView {
                     // Relative path: served by nginx off the shared RAM disk
                     // (and by the server's own dev route). The `?g=` generation
@@ -266,6 +290,7 @@ impl Room {
                     offset: s.offset,
                     ready: s.ready,
                     error: s.error,
+                    error_message: s.error_message.clone(),
                 }),
             },
             queue: self.queue.clone(),
@@ -337,6 +362,10 @@ impl Room {
         conn_id: &str,
         nickname: String,
     ) -> (String, bool) {
+        self.last_join = JOINS.fetch_add(1, Ordering::Relaxed) + 1;
+        self.left_at = None;
+        // Resumes a video that was held because the room was empty.
+        self.reconcile_auto_pause();
         // Legit reclaim: existing seat whose secret matches.
         if self.is_seat_owner(requested_id, seat_token) {
             if let Some(existing) = self.users.get_mut(requested_id) {
@@ -396,12 +425,56 @@ impl Room {
         }
     }
 
+    /// The socket owning this seat has closed: pass the seat to another socket
+    /// of the same user (a second tab), if one is open. Closing a duplicate tab
+    /// used to count as leaving, although the first one was still watching.
+    pub fn pass_seat_to_other_tab(&mut self, client_id: &str) -> bool {
+        let next = self
+            .connections
+            .iter()
+            .find(|(_, handle)| handle.client_id == client_id)
+            .map(|(conn_id, _)| conn_id.clone());
+        let (Some(conn_id), Some(user)) = (next, self.users.get_mut(client_id)) else {
+            return false;
+        };
+        user.conn_id = conn_id;
+        // Reported by the tab that is gone, which will never report recovering.
+        user.buffering = false;
+        self.reconcile_auto_pause();
+        true
+    }
+
     /// Flag a seat as gone without freeing it, so a quick reconnect is seamless.
     pub fn mark_disconnected(&mut self, client_id: &str) {
         if let Some(u) = self.users.get_mut(client_id) {
             u.disconnected = true;
             u.buffering = false;
         }
+        if self.live_user_count() == 0 {
+            self.left_at = Some(self.compute_live_time());
+        }
+    }
+
+    /// Everyone is gone for good: hold the video where the last viewer left it,
+    /// the way the room waits for a buffering viewer — the next to join resumes
+    /// it. The clock used to run on, so a persistent room was hours past the end
+    /// of its video by the time somebody came back.
+    pub fn hold_while_empty(&mut self) {
+        let Some(position) = self.left_at.take() else { return };
+        let v = &mut self.video;
+        if v.media.is_some() && !v.paused {
+            v.current_time = position;
+            v.paused = true;
+            v.auto_paused = true;
+            v.last_update = Instant::now();
+        }
+    }
+
+    /// Current media that needs a proxy stream but has none, because the stream
+    /// was released while the room stood empty.
+    pub fn media_without_stream(&self) -> Option<Media> {
+        let missing = self.video.stream.is_none();
+        self.video.media.clone().filter(|m| missing && m.kind != "youtube")
     }
 
     pub fn remove_user(&mut self, client_id: &str) {
@@ -417,6 +490,12 @@ impl Room {
 
     pub fn is_host_token(&self, token: &str) -> bool {
         !token.is_empty() && constant_time_eq(token, &self.host_token)
+    }
+
+    /// Whether this seat may drive playback and the queue: it exists (a removed
+    /// user's socket can have messages still in flight) and is not locked out.
+    pub fn may_control(&self, client_id: &str) -> bool {
+        self.users.contains_key(client_id) && (!self.locked || self.is_host(client_id))
     }
 
     pub fn is_host(&self, client_id: &str) -> bool {
@@ -488,6 +567,7 @@ impl Room {
 
     pub fn set_media(&mut self, media: Media) {
         let start = if media.start.is_finite() { media.start } else { 0.0 };
+        self.plays += 1;
         self.video.media = Some(media);
         self.video.current_time = start;
         self.video.paused = false;
@@ -526,6 +606,7 @@ impl Room {
             offset: offset.max(0.0),
             ready: false,
             error: false,
+            error_message: None,
         });
     }
 
@@ -534,22 +615,24 @@ impl Room {
     }
 
     /// Flip the stream to ready, but only if it's still the generation that asked
-    /// (a newer change/seek may have superseded it). Returns whether it changed.
+    /// (a newer change/seek may have superseded it) and has not failed since.
+    /// Returns whether it changed. The room's clock starts here.
     pub fn mark_stream_ready(&mut self, generation: u64) -> bool {
         match self.video.stream.as_mut() {
-            Some(s) if s.generation == generation && (!s.ready || s.error) => {
+            Some(s) if s.generation == generation && !s.ready && !s.error => {
                 s.ready = true;
-                s.error = false;
+                self.video.last_update = Instant::now();
                 true
             }
             _ => false,
         }
     }
 
-    pub fn mark_stream_error(&mut self, generation: u64) -> bool {
+    pub fn mark_stream_error(&mut self, generation: u64, message: Option<String>) -> bool {
         match self.video.stream.as_mut() {
             Some(s) if s.generation == generation && !s.error => {
                 s.error = true;
+                s.error_message = message;
                 true
             }
             _ => false,
@@ -708,7 +791,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, db: sqlx::SqlitePool) -> Self {
+    /// `egress` is the guard ffmpeg connects through (see `egress.rs`).
+    pub fn new(config: Config, db: sqlx::SqlitePool, egress: Option<std::net::SocketAddr>) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("WatchSync/3.0")
             .build()
@@ -719,6 +803,8 @@ impl AppState {
             config.stream_audio_bitrate.clone(),
             config.stream_ready_timeout_sec,
             config.stream_max_bytes,
+            config.max_streams,
+            egress,
         );
         let room_limiter =
             IpRateLimiter::new(config.http_room_bucket.capacity, config.http_room_bucket.refill_per_sec);
@@ -975,5 +1061,33 @@ mod tests {
         room.mark_disconnected("alice-01");
         assert!(room.reconcile_auto_pause());
         assert!(!room.video.paused);
+    }
+
+    /// Regression: the clock ran while the stream was still being prepared, so
+    /// every proxied video started as many seconds in as that had taken.
+    #[test]
+    fn the_clock_waits_for_the_stream() {
+        let long_ago = || Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
+        let mut room = room_with(&["alice-01"]);
+        room.begin_stream(1, 0.0);
+        room.video.last_update = long_ago();
+        assert_eq!(room.compute_live_time(), 0.0, "still preparing");
+
+        assert!(room.mark_stream_ready(1));
+        assert!(room.compute_live_time() < 1.0, "starts from the beginning");
+        room.video.last_update = long_ago();
+        assert!(room.compute_live_time() >= 10.0, "and runs from there");
+    }
+
+    /// A failed stream's files are gone, so a late "ready" must not revive it.
+    #[test]
+    fn a_failed_stream_stays_failed() {
+        let mut room = room_with(&["alice-01"]);
+        room.begin_stream(1, 0.0);
+        assert!(room.mark_stream_error(1, Some("too large".into())));
+        assert!(!room.mark_stream_ready(1));
+        let stream = room.snapshot().video.stream.unwrap();
+        assert!(stream.error && !stream.ready);
+        assert_eq!(stream.error_message.as_deref(), Some("too large"));
     }
 }

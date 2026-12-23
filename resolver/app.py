@@ -32,6 +32,7 @@ Endpoints:
 import ipaddress
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -63,9 +64,55 @@ _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 LOG_ENABLED = os.environ.get("RESOLVER_LOG", "1").strip().lower() not in ("0", "false", "no")
 
 
+# What people watch does not belong in a log file: the privacy policy promises
+# that video links stay in memory. They turn up percent-encoded in our own
+# request lines, in plain form in yt-dlp's messages, and as the bare video id in
+# its "[extractor] id: message" prefix. The host is all a diagnosis needs.
+_ENCODED_URL = re.compile(r"https?%3A%2F%2F[^\s&\"']+", re.IGNORECASE)
+_PLAIN_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_VIDEO_ID = re.compile(r"(\[[\w:.+-]+\] )[^\s:]+(?=: )")
+
+
+def _host_only(match):
+    try:
+        host = urllib.parse.urlsplit(urllib.parse.unquote(match.group(0))).hostname
+    except ValueError:
+        host = None
+    return "<%s>" % (host or "url")
+
+
+def redact(msg):
+    """Reduce every link in a log line to its host, and drop video ids."""
+    msg = _ENCODED_URL.sub(_host_only, msg)
+    msg = _PLAIN_URL.sub(_host_only, msg)
+    return _VIDEO_ID.sub(r"\1<id>", msg)
+
+
 def log(msg):
     if LOG_ENABLED:
-        print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg), flush=True)
+        print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S"), redact(msg)), flush=True)
+
+
+class _YdlLogger:
+    """yt-dlp prints errors straight to stderr, `quiet` or not, and with the
+    full link in them. `_fail` logs the same error through `log`, so the copy
+    can go. One warning matters: see `Blocked`."""
+
+    def __init__(self):
+        self.blocked = False
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        if "not a bot" in msg:
+            self.blocked = True
+
+    def error(self, msg):
+        pass
 
 
 def _ip_is_internal(ip):
@@ -138,6 +185,7 @@ YDL_OPTS = {
     "skip_download": True,
     "noplaylist": True,
     "socket_timeout": TIMEOUT,
+    "logger": _YdlLogger(),
     "format": "bv*+ba/b",
 }
 
@@ -283,16 +331,22 @@ SUBS_YDL_OPTS = {
     "skip_download": True,
     "noplaylist": True,
     "socket_timeout": TIMEOUT,
+    "logger": _YdlLogger(),
     "writeautomaticsub": True,
     "subtitleslangs": ["all"],
     "extractor_args": {"youtube": {"skip": ["hls", "dash"]}},
 }
 
-# With a PO-token provider (the watchsync-bgutil sidecar), extract subtitles as
-# the *web* client and attach a "subs" PO token to every caption URL. YouTube
-# rejects auto-translate (tlang=) caption requests without such attestation, so
-# this is what lets viewers' browsers fetch translated tracks directly. The web
-# client can't produce formats without a JS runtime — irrelevant here, we only
+# With a PO-token provider (the watchsync-bgutil sidecar), attach a "subs" PO
+# token to every caption URL. YouTube rejects auto-translate (tlang=) caption
+# requests without such attestation, so this is what lets viewers' browsers
+# fetch translated tracks directly.
+#
+# Extracted as the *web_embedded* client, which covers exactly the videos the
+# app can play. Not as plain "web": as of December 2026 its caption links (the
+# ones carrying exp=xpe) answer 200 with an empty file, PO token or not.
+#
+# Neither can produce formats without a JS runtime — irrelevant here, we only
 # want captions (ignore_no_formats_error). Other extraction paths (/resolve)
 # keep their own options and are unaffected.
 POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "").strip().rstrip("/")
@@ -300,7 +354,7 @@ if POT_PROVIDER_URL:
     SUBS_YDL_OPTS["ignore_no_formats_error"] = True
     SUBS_YDL_OPTS["extractor_args"] = {
         "youtube": {"skip": ["hls", "dash"], "fetch_pot": ["always"],
-                    "player_client": ["web"]},
+                    "player_client": ["web_embedded"]},
         "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]},
     }
 
@@ -311,6 +365,18 @@ if POT_PROVIDER_URL:
 # move_to_end on every hit and every write makes this a real LRU.
 _subs_cache = OrderedDict()  # url -> (monotonic ts, {lang: {name, kind, url, rank}})
 _subs_lock = threading.Lock()
+
+
+# How long a refusal by YouTube is remembered: long enough not to ask again for
+# every viewer in the room, short enough that a later try gets a real answer.
+BLOCKED_CACHE_TTL = 60
+
+
+class Blocked(Exception):
+    """YouTube answered with its bot check ("Sign in to confirm you're not a
+    bot"), which it shows to server addresses for some videos. yt-dlp only warns
+    about it here (see ignore_no_formats_error) and returns no captions, which
+    looks exactly like a video that has none."""
 
 
 def _vtt_url(entries):
@@ -346,13 +412,18 @@ def subtitle_tracks(url):
     now = time.monotonic()
     with _subs_lock:
         hit = _subs_cache.get(url)
-        if hit and now - hit[0] < SUBS_CACHE_TTL:
+        # None instead of tracks: the lookup was blocked.
+        ttl = BLOCKED_CACHE_TTL if hit and hit[1] is None else SUBS_CACHE_TTL
+        if hit and now - hit[0] < ttl:
             _subs_cache.move_to_end(url)
+            if hit[1] is None:
+                raise Blocked("blocked a moment ago")
             return hit[1]
         if hit:
             del _subs_cache[url]  # expired: drop it rather than shadow it
 
-    with yt_dlp.YoutubeDL(SUBS_YDL_OPTS) as ydl:
+    logger = _YdlLogger()
+    with yt_dlp.YoutubeDL({**SUBS_YDL_OPTS, "logger": logger}) as ydl:
         info = ydl.extract_info(url, download=False)
     if info.get("entries"):
         entries = [e for e in info["entries"] if e]
@@ -398,11 +469,15 @@ def subtitle_tracks(url):
         else:
             put(key[:-5] if key.endswith("-orig") else key, name, "auto", track_url, 1)
 
+    if not tracks and logger.blocked:
+        tracks = None
     with _subs_lock:
         _subs_cache[url] = (now, tracks)
         _subs_cache.move_to_end(url)
         while len(_subs_cache) > SUBS_CACHE_MAX:
             _subs_cache.popitem(last=False)
+    if tracks is None:
+        raise Blocked("YouTube asked for its bot check")
     return tracks
 
 
@@ -473,6 +548,10 @@ def fetch_subtitle(url, lang):
                 raise
     if len(body) > MAX_SUB_BYTES:
         raise ValueError("subtitle track too large")
+    # YouTube's way of refusing without saying so. Passed on, it looked like a
+    # success, and was cached as one for an hour.
+    if not body.strip():
+        raise ValueError("subtitle track is empty")
 
     with _body_lock:
         global _body_bytes
@@ -543,6 +622,13 @@ class Handler(BaseHTTPRequestHandler):
         log("%s failed: %s: %s" % (what, type(exc).__name__, exc))
         return self._send(code, {"error": "%s failed" % what})
 
+    def _fail_subtitles(self, exc, what):
+        if isinstance(exc, Blocked):
+            log("%s blocked: %s" % (what, exc))
+            return self._send(503, {
+                "error": "YouTube is blocking subtitle lookups for this video right now — try again later."})
+        return self._fail(502, exc, what)
+
     def do_GET(self):  # noqa: N802 (http.server API)
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -575,7 +661,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self._send(200, list_subtitles(url))
             except Exception as exc:  # noqa: BLE001
-                return self._fail(502, exc, "subtitle listing")
+                return self._fail_subtitles(exc, "subtitle listing")
         if parsed.path == "/subtitles/get":
             lang = (qs.get("lang") or [""])[0]
             if not lang or len(lang) > 20:
@@ -588,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
                 # the caller already sent us.
                 return self._send(404, {"error": "no subtitles for that language"})
             except Exception as exc:  # noqa: BLE001
-                return self._fail(502, exc, "subtitle fetch")
+                return self._fail_subtitles(exc, "subtitle fetch")
         return self._send(404, {"error": "not found"})
 
     def log_message(self, fmt, *args):
@@ -599,5 +685,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # yt-dlp loads its plugins when the first YoutubeDL is created, and not
+    # thread-safely: two lookups arriving right after a start used to race for
+    # it, and one could go out without its PO token. Load them now instead.
+    yt_dlp.YoutubeDL(SUBS_YDL_OPTS).close()
     print(f"watchsync-resolver listening on :{PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

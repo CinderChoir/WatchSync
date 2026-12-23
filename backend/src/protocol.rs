@@ -53,6 +53,9 @@ pub struct StreamView {
     pub ready: bool,
     /// True when the resolver or ffmpeg failed — the client surfaces an error.
     pub error: bool,
+    /// What to tell the viewer about it, when more is known than "it failed".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 /// Authoritative playback state. `current_time` is the *extrapolated* live
@@ -65,6 +68,9 @@ pub struct VideoView {
     pub paused: bool,
     pub rate: f64,
     pub server_time: f64,
+    /// Counts the videos this room has started. Two plays of the same link have
+    /// the same `source`; this is what tells them apart.
+    pub play_id: u64,
     /// Present when the media is served through the server-side HLS proxy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamView>,
@@ -183,6 +189,10 @@ pub enum ClientMsg {
         /// Absent for a manual (host) skip, which always advances.
         #[serde(default)]
         ended_media: Option<String>,
+        /// Which play of it finished (`VideoView::play_id`), so the same video
+        /// queued twice is not skipped by the second viewer to finish it.
+        #[serde(default)]
+        ended_play: Option<u64>,
     },
     /// Play the queue item at `index` now, taking it out of the queue.
     QueuePlay {

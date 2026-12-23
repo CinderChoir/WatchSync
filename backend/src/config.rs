@@ -61,10 +61,12 @@ pub struct Config {
     pub streams_dir: PathBuf,
     /// `-hls_time`: target segment length in seconds.
     pub hls_segment_sec: u32,
-    /// `-fs`: hard byte ceiling on ONE room's ffmpeg output. The RAM disk is
-    /// shared by every room, so without a per-room budget a single long video
-    /// fills it and every other room's ffmpeg dies with ENOSPC.
+    /// Byte ceiling on ONE room's stream output; a stream that passes it is
+    /// stopped with an error. The RAM disk is shared by every room, so without
+    /// a per-room budget a single long video leaves nothing for the others.
     pub stream_max_bytes: u64,
+    /// ffmpeg processes allowed to run at once, across all rooms.
+    pub max_streams: usize,
     /// `-b:a` for the transcoded AAC audio track.
     pub stream_audio_bitrate: String,
     /// How long to wait for ffmpeg to produce a playable playlist before
@@ -141,9 +143,10 @@ impl Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/dev/shm/streams")),
             hls_segment_sec: uint("HLS_SEGMENT_SEC", 4) as u32,
-            // 1 GiB: roughly a 2h 1080p H.264 remux, and half the default 2g
-            // tmpfs, so one room cannot starve the rest on its own.
-            stream_max_bytes: uint("STREAM_MAX_BYTES", 1024 * 1024 * 1024),
+            // 1.5 GiB: about 2h at 1.8 Mbit/s or 35 min at 6 Mbit/s, and three
+            // quarters of the default 2g tmpfs, so other rooms keep some space.
+            stream_max_bytes: uint("STREAM_MAX_BYTES", 1536 * 1024 * 1024),
+            max_streams: uint("MAX_STREAMS", 8) as usize,
             stream_audio_bitrate: env::var("STREAM_AUDIO_BITRATE")
                 .ok()
                 .map(|s| s.trim().to_string())

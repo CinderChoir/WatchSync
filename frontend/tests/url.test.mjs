@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-const { normalizeMediaUrl } = await import('../src/lib/url.ts');
+const { normalizeMediaUrl, roomIdFromPath } = await import('../src/lib/url.ts');
 
 test('bare hosts get https', () => {
   assert.equal(normalizeMediaUrl('youtube.com/watch?v=abc'), 'https://youtube.com/watch?v=abc');
@@ -21,4 +21,10 @@ test('things that are not links are only trimmed', () => {
   assert.equal(normalizeMediaUrl('localhost/a.mp4'), 'localhost/a.mp4');
   assert.equal(normalizeMediaUrl('file.mp4'), 'file.mp4');
   assert.equal(normalizeMediaUrl(''), '');
+});
+
+test('a room link works in any capitalization', () => {
+  assert.equal(roomIdFromPath('/r/Movie-Night'), 'movie-night');
+  assert.equal(roomIdFromPath('/r/x7k2m9qe4w'), 'x7k2m9qe4w');
+  for (const path of ['/', '/r/', '/r/a/b', '/r/a_b', '/privacy']) assert.equal(roomIdFromPath(path), null, path);
 });

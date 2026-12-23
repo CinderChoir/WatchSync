@@ -5,6 +5,17 @@ const IFRAME_API_SRC = 'https://www.youtube.com/iframe_api';
 /** An `onPlaybackRateChange` matching a rate we set ourselves this recently is
  *  ours. Generous: the event crosses the iframe boundary via postMessage. */
 const OWN_RATE_WINDOW_MS = 2000;
+/** Playback this far from where it should be means somebody seeked. Smaller
+ *  differences come from buffering and from the player's clock updating late. */
+const SEEK_JUMP_SEC = 1.5;
+/** Seeks closer together than this are one gesture (a held arrow key); the room
+ *  hears where it started and where it ended. */
+const SEEK_BURST_MS = 250;
+/** Give up waiting for a seek of ours to land after this long. */
+const OWN_SEEK_EXPIRY_MS = 10000;
+/** A "playing" reported this soon after we paused is the tail of a seek or of
+ *  autoplay, not somebody pressing play. */
+const PAUSE_SETTLE_MS = 2000;
 /** Shared across adapter instances: the API is a page-global, loaded once. */
 let apiPromise: Promise<boolean> | null = null;
 
@@ -55,6 +66,21 @@ export class YouTubePlayer implements Player {
   /** Rate we last set ourselves, and when — see `setRate`. */
   private ownRate: number | null = null;
   private ownRateAt = 0;
+  // YouTube reports bare state changes: PLAYING may mean the viewer pressed
+  // play, seeked, or that a seek of ours or a stall has finished buffering.
+  // Forwarding each as "play" made every viewer answer every seek with their
+  // own position, and dragged the room back to whoever had just stalled. So we
+  // track what the room already knows about this player and report only what
+  // differs from it.
+  private known = { playing: false, time: 0, at: 0, running: false };
+  /** A seek the room already knows about is under way, until this time. */
+  private ownSeekUntil = 0;
+  private pauseSettlesUntil = 0;
+  /** The last poll found playback somewhere unexpected — see `poll`. */
+  private jumpSeen = false;
+  private live = false;
+  private lastSeekReport = 0;
+  private seekReportTimer: number | null = null;
   /** Bumped per `load()`; `unload()` disposes. Both are checked after the API
    *  await so a superseded or torn-down load doesn't build an iframe anyway. */
   private loadSeq = 0;
@@ -69,6 +95,8 @@ export class YouTubePlayer implements Player {
   async load(media: Media) {
     const seq = ++this.loadSeq;
     this.disposed = false;
+    this.live = !!media.is_live;
+    this.known = { playing: false, time: this.live ? 0 : media.start || 0, at: Date.now(), running: false };
     this.mount.innerHTML = '<div id="yt-iframe-target"></div>';
     const ok = await this.waitForApi();
 
@@ -132,6 +160,7 @@ export class YouTubePlayer implements Player {
     this.pollTimer = window.setInterval(() => {
       if (!this.ready) return;
       this.events.fire('timeupdate', { currentTime: this.getTime() });
+      this.poll();
       // If the viewer unmuted through YouTube's own volume control, the muted
       // fallback is over — let the UI drop its "tap for sound" overlay.
       if (this.mutedFallback && this.yt && !this.yt.isMuted()) {
@@ -169,19 +198,110 @@ export class YouTubePlayer implements Player {
   }
 
   private onStateChange(data: number) {
-    if (this.suppress) return;
     const S = window.YT!.PlayerState;
     const ct = this.getTime();
     if (data === S.PLAYING) {
       this.events.fire('buffering', { buffering: false });
-      this.events.fire('play', { currentTime: ct });
+      if (Date.now() < this.pauseSettlesUntil) return;
+      const seeked = this.observe(ct, true);
+      if (this.suppress) return;
+      if (!this.known.playing) {
+        this.known.playing = true;
+        this.events.fire('play', { currentTime: ct });
+      } else if (seeked) {
+        this.reportSeek(ct);
+      }
     } else if (data === S.PAUSED) {
-      this.events.fire('pause', { currentTime: ct });
+      this.pauseSettlesUntil = 0;
+      const seeked = this.observe(ct, false);
+      if (this.suppress) return;
+      if (this.known.playing) {
+        this.known.playing = false;
+        this.events.fire('pause', { currentTime: ct });
+      } else if (seeked) {
+        this.reportSeek(ct);
+      }
     } else if (data === S.BUFFERING) {
-      this.events.fire('buffering', { buffering: true });
+      // Remember where playback should be, not where the player says it is: the
+      // difference, once it plays again, is what tells a seek from a stall.
+      this.anchor(this.expectedTime(), false);
+      if (!this.suppress) this.events.fire('buffering', { buffering: true });
     } else if (data === S.ENDED) {
-      this.events.fire('ended');
+      this.anchor(ct, false);
+      if (!this.suppress) this.events.fire('ended');
     }
+  }
+
+  private anchor(time: number, running: boolean) {
+    this.known.time = time;
+    this.known.at = Date.now();
+    this.known.running = running;
+    this.jumpSeen = false;
+  }
+
+  private expectedTime() {
+    const { time, at, running } = this.known;
+    return running ? time + ((Date.now() - at) / 1000) * this.getRate() : time;
+  }
+
+  private isOff(time: number) {
+    return Math.abs(time - this.expectedTime()) > SEEK_JUMP_SEC * Math.max(1, this.getRate());
+  }
+
+  /** Take note of the player's position. True if it got there by a seek the
+   *  room has not heard about. */
+  private observe(time: number, running: boolean): boolean {
+    const off = this.isOff(time);
+    if (this.ownSeekUntil) {
+      // Our own seek: not there yet, landed, or given up on. None is news.
+      if (off && Date.now() < this.ownSeekUntil) return false;
+      this.ownSeekUntil = 0;
+      this.anchor(time, running);
+      return false;
+    }
+    this.anchor(time, running);
+    return off && !this.live;
+  }
+
+  /** Keep `known` close to the player between state changes, and catch seeks
+   *  made while paused, for which YouTube raises no event at all. */
+  private poll() {
+    const S = window.YT!.PlayerState;
+    let state: number;
+    try {
+      state = this.yt!.getPlayerState();
+    } catch {
+      return;
+    }
+    const ct = this.getTime();
+    if (state === S.PAUSED) {
+      if (this.observe(ct, false)) this.reportSeek(ct);
+    } else if (state === S.PLAYING) {
+      // A jump while playing is reported with the state change that follows it,
+      // which still needs the old position to see it. If none follows by the
+      // next poll it was no seek (an ad, a throttled tab): just adopt it.
+      if (!this.ownSeekUntil && !this.jumpSeen && this.isOff(ct)) this.jumpSeen = true;
+      else this.observe(ct, true);
+    }
+  }
+
+  /** A seek the room already knows about: its result must not be reported. */
+  private expectSeek(time: number) {
+    this.ownSeekUntil = Date.now() + OWN_SEEK_EXPIRY_MS;
+    this.anchor(time, false);
+  }
+
+  private reportSeek(time: number) {
+    const send = () => {
+      this.lastSeekReport = Date.now();
+      this.events.fire('seek', { currentTime: time });
+    };
+    if (this.seekReportTimer !== null) clearTimeout(this.seekReportTimer);
+    else if (Date.now() - this.lastSeekReport >= SEEK_BURST_MS) return send();
+    this.seekReportTimer = window.setTimeout(() => {
+      this.seekReportTimer = null;
+      send();
+    }, SEEK_BURST_MS);
   }
 
   unload() {
@@ -192,6 +312,10 @@ export class YouTubePlayer implements Player {
     if (this.blockCheckTimer) {
       clearTimeout(this.blockCheckTimer);
       this.blockCheckTimer = null;
+    }
+    if (this.seekReportTimer !== null) {
+      clearTimeout(this.seekReportTimer);
+      this.seekReportTimer = null;
     }
     this.mutedFallback = false;
     if (this.yt) {
@@ -293,12 +417,21 @@ export class YouTubePlayer implements Player {
     if (Math.abs(this.getRate() - rate) > 0.001) this.setRate(rate);
     this.withSuppression(() => {
       try {
+        const S = window.YT!.PlayerState;
+        const state = this.yt!.getPlayerState();
         let seeked = false;
+        // Noted before the calls below, whose state changes come back as events.
+        this.known.playing = !paused;
+        this.pauseSettlesUntil = 0;
         if (Math.abs(this.getTime() - currentTime) > 0.6) {
+          this.expectSeek(currentTime);
           this.yt!.seekTo(currentTime, true);
           seeked = true;
         }
-        if (paused) this.yt!.pauseVideo();
+        if (paused) {
+          if (state !== S.PAUSED && state !== S.ENDED) this.pauseSettlesUntil = Date.now() + PAUSE_SETTLE_MS;
+          this.yt!.pauseVideo();
+        }
         // playVideo() on an ENDED player starts over from 0 — never what the
         // room means. A seek back into the video above leaves ENDED first.
         else if (seeked || !this.isEnded()) this.yt!.playVideo();
@@ -370,12 +503,21 @@ export class YouTubePlayer implements Player {
     }
   }
 
+  /** The viewer's arrow keys. Reported right here: a paused player raises no
+   *  event for a seek, and the next heartbeat used to put it back. */
   seekBy(deltaSec: number) {
+    if (!this.ready || !this.yt) return;
+    // While a seek is still landing the player reports the old position, and
+    // the second press of a quick pair would start from there.
+    const from = this.ownSeekUntil ? this.known.time : this.getTime();
+    const target = Math.max(0, from + deltaSec);
     try {
-      this.yt!.seekTo(Math.max(0, this.getTime() + deltaSec), true);
+      this.yt.seekTo(target, true);
     } catch {
-      /* ignore */
+      return;
     }
+    this.expectSeek(target);
+    this.reportSeek(target);
   }
 
   togglePlay() {

@@ -16,7 +16,7 @@ FROM python:3.12-slim
 # to float independently, which breaks PO tokens silently.
 #
 # To update:  docker build --build-arg YTDLP_VERSION=<new> ./resolver
-ARG YTDLP_VERSION=2026.12.6
+ARG YTDLP_VERSION=2026.12.12
 ARG POT_PLUGIN_VERSION=2.0.2
 
 # No ffmpeg is needed: we only extract stream URLs, never download or merge.

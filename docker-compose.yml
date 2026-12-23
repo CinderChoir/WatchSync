@@ -51,9 +51,11 @@ services:
     restart: unless-stopped
     <<: *security
     logging: *logging
-    # No limits at all previously: one runaway ffmpeg or a yt-dlp burst could
-    # OOM the host and take down all four containers, not just itself.
-    mem_limit: 2g
+    # Must stay well above STREAMS_TMPFS_SIZE: files ffmpeg writes to the
+    # streams tmpfs count as this container's memory. With both at 2g, a filling
+    # volume got ffmpeg OOM-killed in whichever room started a video next. The
+    # extra 1g is for the ffmpeg processes and the server itself.
+    mem_limit: ${SERVER_MEM_LIMIT:-3g}
     cpus: "2.0"
     pids_limit: 512
     environment:
@@ -108,6 +110,7 @@ services:
       - STREAM_AUDIO_BITRATE
       - STREAM_READY_TIMEOUT_SEC
       - STREAM_MAX_BYTES
+      - MAX_STREAMS
       - STREAMS_DIR
     depends_on:
       watchsync-resolver:
@@ -286,8 +289,8 @@ volumes:
   # RAM-backed scratch space for the per-room HLS proxy, shared between the
   # server (ffmpeg writes) and the client (nginx reads). tmpfs so segments never
   # touch disk; sized because a proxied VOD is kept in full until the room ends
-  # (a 2h 1080p remux can reach a few GB — raise STREAMS_TMPFS_SIZE if you watch
-  # long/high-bitrate files). mode=1777 (like /dev/shm) because the server runs
+  # (a 2h 1080p remux can reach a few GB — for long/high-bitrate files raise
+  # STREAMS_TMPFS_SIZE, SERVER_MEM_LIMIT and STREAM_MAX_BYTES together). mode=1777 (like /dev/shm) because the server runs
   # as uid 10001 and nginx reads as uid 101.
   # NOTE: driver_opts are frozen at first creation. To change the size later:
   #   docker compose -p watchsync down && docker volume rm watchsync_watchsync-streams

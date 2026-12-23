@@ -3,6 +3,7 @@
 // components call its methods; it never imports React.
 
 import { captions } from './lib/captions';
+import { mergeHistory } from './lib/chat';
 import {
   ensureClientId,
   readHostToken,
@@ -37,6 +38,7 @@ class WatchSyncClient {
 
   player: Player | null = null;
   private currentMedia: Media | null = null;
+  private currentPlayId = 0;
   /** The proxy playlist path the Html5Player is currently loaded with (incl. the
    *  `?g=` generation), so we know when a seek-respawn requires a reload. */
   private currentStreamPath: string | null = null;
@@ -110,9 +112,10 @@ class WatchSyncClient {
       this.sync?.setDriftTolerance(m.config.drift_tolerance_sec);
       this.sync?.onJoined();
       store.setConfig(m.config.allowed_rates, m.config.max_queue_length);
-      if (!this.hasJoinedOnce) {
-        store.setChat(m.chat_history.map((e) => this.toChatItem(e)));
-      }
+      const history = m.chat_history.map((e) => this.toChatItem(e));
+      // On a reconnect, fill in what was said while we were away. This used to
+      // be skipped, so those messages only showed up after a page reload.
+      store.setChat(this.hasJoinedOnce ? mergeHistory(store.chat, history) : history);
       this.hasJoinedOnce = true;
       // The socket carried our session cookie; adopt the server's view of the
       // account so the UI agrees with what the room sees.
@@ -123,7 +126,8 @@ class WatchSyncClient {
           color: m.account.color,
         });
       }
-      const changed = !sameMedia(m.snapshot.video.media, this.currentMedia);
+      const changed =
+        !sameMedia(m.snapshot.video.media, this.currentMedia) || m.snapshot.video.play_id !== this.currentPlayId;
       this.applySnapshot(m.snapshot);
       // If the player already exists for this media (a reconnect), snap straight
       // to the live position; otherwise the mount effect will applyInitial.
@@ -240,6 +244,7 @@ class WatchSyncClient {
       users: snap.users,
       queue: snap.queue,
       media: snap.video.media,
+      playId: snap.video.play_id,
       stream: snap.video.stream ?? null,
       rate: snap.video.rate || 1,
     });
@@ -260,7 +265,7 @@ class WatchSyncClient {
    *  Driven by the VideoPlayer mount effect whenever media or stream changes. */
   reconcilePlayer() {
     if (!this.mounts || !this.sync) return;
-    const { media, stream } = useStore.getState();
+    const { media, playId, stream } = useStore.getState();
     captions.onMedia(media);
     if (!media) {
       this.teardownPlayer();
@@ -268,29 +273,34 @@ class WatchSyncClient {
       return;
     }
     if (media.kind === 'youtube') {
-      this.ensureYouTube(media);
+      this.ensureYouTube(media, playId);
     } else {
-      this.ensureProxyStream(media, stream);
+      this.ensureProxyStream(media, playId, stream);
     }
   }
 
-  /** YouTube: unchanged IFrame path — no server-side proxy, no offset. */
-  private ensureYouTube(media: Media) {
+  /** YouTube: unchanged IFrame path — no server-side proxy, no offset. Mounted
+   *  afresh when the same video starts over, or the one at its end would stay. */
+  private ensureYouTube(media: Media, playId: number) {
     this.sync!.setStreamOffset(0);
-    if (this.player && this.currentStreamPath === null && sameMedia(media, this.currentMedia)) return;
-    this.mountPlayer(media, media, null);
+    const mounted = this.player && this.currentStreamPath === null;
+    if (mounted && sameMedia(media, this.currentMedia) && playId === this.currentPlayId) return;
+    this.mountPlayer(media, media, playId, null);
     this.pollYouTubeTitle(media);
   }
 
   /** Non-YouTube: play the server-side HLS proxy off /api/streams once ffmpeg
    *  has produced a playlist. Reloads in place when the stream is respawned
    *  (e.g. on a seek — the `?g=` generation in the path changes). */
-  private ensureProxyStream(media: Media, stream: StreamView | null) {
+  private ensureProxyStream(media: Media, playId: number, stream: StreamView | null) {
     const store = useStore.getState();
     if (!stream || stream.error) {
       this.teardownPlayer();
       if (stream?.error) {
-        store.setStatus('This media could not be streamed (unsupported codec, auth, or DRM).', true);
+        store.setStatus(
+          stream.error_message ?? 'This media could not be streamed (unsupported codec, auth, or DRM).',
+          true,
+        );
       } else {
         store.setStatus('');
       }
@@ -308,21 +318,22 @@ class WatchSyncClient {
     store.setStatus('');
     // hls.js plays the local playlist; keep the logical media for title/live/UI.
     const hlsMedia: Media = { ...media, kind: 'hls', source: stream.path };
-    this.mountPlayer(media, hlsMedia, stream.path);
+    this.mountPlayer(media, hlsMedia, playId, stream.path);
   }
 
   /** Tear down the old player and mount a fresh one. `logical` is the media used
    *  for UI/title/live; `playable` is what the player actually loads (identical
    *  for YouTube, the local proxy playlist for everything else). */
-  private mountPlayer(logical: Media, playable: Media, streamPath: string | null) {
+  private mountPlayer(logical: Media, playable: Media, playId: number, streamPath: string | null) {
     this.teardownPlayer();
     this.currentMedia = logical;
+    this.currentPlayId = playId;
     this.currentStreamPath = streamPath;
     const player = pickPlayer(playable, this.mounts!);
     this.player = player;
     player.load(playable);
     this.sync!.setLive(!!logical.is_live);
-    this.sync!.setMediaSource(logical.source);
+    this.sync!.setMediaSource(logical.source, playId);
     this.sync!.setPlayer(player);
     if (this.lastVideoState?.media) this.sync!.applyInitial(this.lastVideoState);
     this.applyLockToPlayer();

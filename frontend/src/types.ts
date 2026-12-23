@@ -28,6 +28,8 @@ export interface StreamView {
   offset: number;
   ready: boolean;
   error: boolean;
+  /** Why it failed, when the server knows more than "it failed". */
+  error_message?: string;
 }
 
 export interface VideoView {
@@ -36,6 +38,8 @@ export interface VideoView {
   paused: boolean;
   rate: number;
   server_time: number;
+  /** Counts the videos the room has started; tells two plays of one link apart. */
+  play_id: number;
   /** Present when the media plays through the server-side HLS proxy. */
   stream?: StreamView | null;
 }
@@ -115,7 +119,7 @@ export type ClientMsg =
   | { type: 'queue_add'; url: string; title?: string; is_live?: boolean }
   | { type: 'queue_remove'; index: number }
   | { type: 'queue_move'; from: number; to: number }
-  | { type: 'queue_skip'; ended_media?: string }
+  | { type: 'queue_skip'; ended_media?: string; ended_play?: number }
   | { type: 'queue_play'; index: number }
   | { type: 'kick_user'; client_id: string }
   | { type: 'ban_user'; client_id: string }

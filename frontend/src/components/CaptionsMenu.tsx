@@ -10,6 +10,7 @@ export default function CaptionsMenu() {
   const media = useStore((s) => s.media);
   const tracks = useStore((s) => s.captionTracks);
   const loading = useStore((s) => s.captionsLoading);
+  const error = useStore((s) => s.captionsError);
   const active = useStore((s) => s.captionLang);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
@@ -99,7 +100,7 @@ export default function CaptionsMenu() {
               {loading && <div className="px-3 py-2 text-sm text-dim">Loading languages…</div>}
               {!loading && tracks && items.length === 0 && (
                 <div className="px-3 py-2 text-sm text-dim">
-                  {tracks.length === 0 ? 'No subtitles available' : 'No match'}
+                  {tracks.length === 0 ? (error ?? 'No subtitles available') : 'No match'}
                 </div>
               )}
               {items.map((t) => (
