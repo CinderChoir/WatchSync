@@ -63,7 +63,8 @@ cd WatchSync
 
 cp .env.example .env
 $EDITOR .env                                  # set PUBLIC_ORIGIN to your https URL
-$EDITOR frontend/src/components/Privacy.tsx   # REQUIRED: your name + contact email
+cp frontend/src/components/Privacy.example.ts frontend/src/components/Privacy.local.ts
+$EDITOR frontend/src/components/Privacy.local.ts   # REQUIRED: your name + contact email
 
 docker network create proxy                   # skip if it already exists
 
@@ -91,7 +92,8 @@ Portainer's web editor can't build images, so build them on the host first.
 ```bash
 git clone https://github.com/Houdini99/WatchSync.git
 cd WatchSync
-$EDITOR frontend/src/components/Privacy.tsx   # REQUIRED: your name + contact email
+cp frontend/src/components/Privacy.example.ts frontend/src/components/Privacy.local.ts
+$EDITOR frontend/src/components/Privacy.local.ts   # REQUIRED: your name + contact email
 docker build -t watchsync-server:latest   ./backend
 docker build -t watchsync-client:latest   ./frontend
 docker build -t watchsync-resolver:latest ./resolver
@@ -131,7 +133,7 @@ Visit your domain and click **Create a Room**. Open `/privacy` once to check tha
 
 ```bash
 cd WatchSync
-git pull --autostash        # keeps your Privacy.tsx edits; on a conflict, keep your CONTROLLER values
+git pull                    # your .env and Privacy.local.ts are ignored by git and stay as they are
 
 docker build -t watchsync-server:latest   ./backend
 docker build -t watchsync-client:latest   ./frontend
@@ -322,10 +324,11 @@ password hashes, the `ws_session` cookie, per-IP rate-limit buckets, and the one
 
 > [!IMPORTANT]
 > **You have to fill in the controller details yourself.** The repository ships placeholders
-> (`[Your full name]`, `privacy@example.com`) in the `CONTROLLER` block at the top of
-> [`frontend/src/components/Privacy.tsx`](frontend/src/components/Privacy.tsx). Whoever runs an
-> instance is the controller under the GDPR, so replace them with your own details before going
-> live. The notice is compiled into the client image: edit the file *before*
+> (`[Your full name]`, `privacy@example.com`) in
+> [`Privacy.example.ts`](frontend/src/components/Privacy.example.ts). Copy that file to
+> `Privacy.local.ts` next to it and enter your own details there: whoever runs an instance is the
+> controller under the GDPR. Git ignores the copy, so your details stay out of the repository — keep
+> a backup of it. The notice is compiled into the client image: create the file *before*
 > `docker build ./frontend`, and rebuild the client after every change to it.
 
 | Field | Notes |
@@ -336,7 +339,7 @@ password hashes, the `ws_session` cookie, per-IP rate-limit buckets, and the one
 | `hoster` | Optional — whoever runs the machine, named as an Art. 28 processor. Empty renders the unnamed wording, which Art. 13(1)(e) already satisfies. |
 | `authority` | Your state's data-protection authority (Art. 77). Empty falls back to a link to the BfDI list. |
 
-Also bump `LAST_UPDATED` whenever the notice changes.
+Also bump `LAST_UPDATED` in [Privacy.tsx](frontend/src/components/Privacy.tsx) whenever the notice changes.
 
 > **Logs.** The resolver's access log (on by default) records each request line, which includes
 > the full media URL being resolved. If that doesn't match what your notice promises, set
@@ -372,7 +375,7 @@ In Portainer: stop the stack, delete `watchsync_watchsync-streams` under **Volum
 
 **A LAN/private URL is rejected with "not allowed"** — that's the SSRF guard. Set `ALLOW_PRIVATE_URLS=true` if the instance isn't publicly reachable (or you accept the risk).
 
-**`/privacy` shows `[Your full name]`** — the placeholders are still in [Privacy.tsx](frontend/src/components/Privacy.tsx). Fill them in and rebuild the client image.
+**`/privacy` shows `[Your full name]`** — there was no `Privacy.local.ts` when the client image was built. Create it from [Privacy.example.ts](frontend/src/components/Privacy.example.ts) with your details and rebuild the image.
 
 **`watchsync-bgutil` shows unhealthy** — the healthcheck must probe `http://127.0.0.1:4416/ping` via `node` (the image has no python and listens on 4416); the bundled compose file does this correctly.
 
@@ -488,8 +491,9 @@ frontend/                React + Vite client
     store.ts             Zustand UI store
     sync/                SyncEngine + player adapters (HTML5/HLS, YouTube)
     components/          React UI (Room, TopBar, VideoPlayer, Chat, Queue, …)
-      Privacy.tsx        bilingual (DE/EN) GDPR privacy notice — fill in the
-                         CONTROLLER block before going live
+      Privacy.tsx        bilingual (DE/EN) GDPR privacy notice
+      Privacy.example.ts template for your own Privacy.local.ts (name, contact) —
+                         create it before going live
     lib/                 socket, identity, API wrappers, captions/VTT, sound,
                          router (nav.ts), chat timestamps, URL helpers
   tests/                 node:test suites (sync engine, players, timestamps, URLs)

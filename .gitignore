@@ -14,6 +14,8 @@ __pycache__/
 *.py[cod]
 
 # Env / local
+# The operator's name and contact address for the privacy page
+/frontend/src/components/Privacy.local.ts
 .env
 .env.*
 !.env.example

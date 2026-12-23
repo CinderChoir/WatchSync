@@ -1,34 +1,29 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 import { navigate } from '../lib/nav';
+import { CONTROLLER as PLACEHOLDERS } from './Privacy.example';
 
-// ═══════════════════════════════════════════════════════════════════════════
-//
-//  FILL THIS IN BEFORE DEPLOYING. The values below are placeholders — whoever
-//  runs an instance is its controller and must enter their own details (see
-//  "Privacy policy" in the README).
-//
-//  Art. 13(1)(a)+(b) GDPR requires the controller's identity and contact
-//  details. For a private, non-commercial service there is no § 5 DDG
-//  ("Impressum") duty, so a postal address is not required — a real name plus a
-//  working contact address is enough. `address` may stay empty; the block is
-//  simply omitted then. `authority` should be the data-protection authority of
-//  the federal state you live in (Art. 77 GDPR); leaving it empty falls back to
-//  the generic pointer to the list of German authorities.
-// ═══════════════════════════════════════════════════════════════════════════
-const CONTROLLER = {
-  name: '[Your full name]',
-  address: [] as string[], // e.g. ['Musterstraße 1', '12345 Musterstadt', 'Deutschland']
-  email: 'privacy@example.com',
+/** Who runs this instance: its controller under the GDPR. */
+export interface ControllerDetails {
+  name: string;
+  /** Postal address, one entry per line. Empty omits the block. */
+  address: string[];
+  email: string;
   /** Who runs the machine this instance is hosted on (Art. 28 processor).
    *  Naming them is optional — Art. 13(1)(e) is satisfied by the category
    *  alone — so '' renders the unnamed wording. */
-  hoster: '',
+  hoster: string;
   /** Your competent supervisory authority, or '' for the generic pointer. */
-  authority: '',
-};
+  authority: string;
+}
 
-const LAST_UPDATED = { de: '2. September 2026', en: '2 September 2026' };
+// Your own details go into Privacy.local.ts, which git ignores: copy
+// Privacy.example.ts and fill it in before deploying (see "Privacy policy" in
+// the README). Without that file the page shows the example's placeholders.
+const local = import.meta.glob<{ CONTROLLER: Partial<ControllerDetails> }>('./Privacy.local.ts', { eager: true });
+const CONTROLLER: ControllerDetails = { ...PLACEHOLDERS, ...local['./Privacy.local.ts']?.CONTROLLER };
+
+const LAST_UPDATED = { de: '23. Dezember 2026', en: '23 December 2026' };
 
 const AUTHORITY_LIST = 'https://www.bfdi.bund.de/DE/Service/Anschriften/anschriften_node.html';
 const GOOGLE_PRIVACY = 'https://policies.google.com/privacy';
@@ -135,7 +130,8 @@ function German() {
         <li>
           Räume, Chatverlauf, Warteschlange und Teilnehmerliste liegen ausschließlich im Arbeitsspeicher des Servers und
           werden <strong className="text-text">fünf Minuten</strong> nach dem Verlassen des letzten Teilnehmers
-          vollständig gelöscht. Nichts davon wird auf eine Festplatte geschrieben.
+          vollständig gelöscht. Ausnahme: Räume, die der Host auf „Persist“ gestellt hat, bleiben bestehen, bis er das
+          wieder ausschaltet oder der Server neu startet. Nichts davon wird auf eine Festplatte geschrieben.
         </li>
         <li>Ein Konto ist optional und benötigt keine E-Mail-Adresse.</li>
         <li>
@@ -310,7 +306,7 @@ function German() {
       <Table
         head={['Daten', 'Dauer']}
         rows={[
-          ['Raum, Chat, Warteschlange, Teilnehmer', 'gelöscht 5 Minuten nachdem der letzte Teilnehmer den Raum verlassen hat'],
+          ['Raum, Chat, Warteschlange, Teilnehmer', 'gelöscht 5 Minuten nachdem der letzte Teilnehmer den Raum verlassen hat; bei Räumen auf „Persist“ erst, wenn der Host das ausschaltet oder der Server neu startet'],
           ['Chatverlauf innerhalb eines Raums', 'nur die letzten 80 Nachrichten'],
           ['Server-Logdaten', 'nur lokal auf dem Server, keine Auswertung; gelöscht spätestens beim Aktualisieren oder Neuaufsetzen des Dienstes'],
           ['IP im Rate-Limit', 'höchstens 10 Minuten nach dem letzten Zugriff'],
@@ -430,7 +426,8 @@ function English() {
         <li>No tracking, no advertising or analytics cookies, no profiling.</li>
         <li>
           Rooms, chat history, the queue and the participant list live only in the server's memory and are{' '}
-          <strong className="text-text">deleted five minutes</strong> after the last person leaves. None of it is
+          <strong className="text-text">deleted five minutes</strong> after the last person leaves. The exception:
+          rooms the host has set to “Persist” stay until the host turns that off or the server restarts. None of it is
           written to disk.
         </li>
         <li>Accounts are optional and require no email address.</li>
@@ -595,7 +592,7 @@ function English() {
       <Table
         head={['Data', 'Retention']}
         rows={[
-          ['Room, chat, queue, participants', 'deleted 5 minutes after the last participant leaves'],
+          ['Room, chat, queue, participants', 'deleted 5 minutes after the last participant leaves; for rooms set to “Persist”, once the host turns that off or the server restarts'],
           ['Chat history within a room', 'only the last 80 messages'],
           ['Server logs', 'local to the server only, never analysed; deleted at the latest when the service is updated or rebuilt'],
           ['IP in the rate limiter', 'at most 10 minutes after the last request'],
