@@ -58,7 +58,7 @@ Everything except YouTube plays through a **server-side HLS proxy**: one ffmpeg 
 ### Option A — Docker Compose
 
 ```bash
-git clone https://github.com/Houdini99/WatchSync.git
+git clone https://github.com/CinderChoir/WatchSync.git
 cd WatchSync
 
 cp .env.example .env
@@ -90,7 +90,7 @@ Portainer's web editor can't build images, so build them on the host first.
 **1. Get the source, fill in the privacy notice, build the images**
 
 ```bash
-git clone https://github.com/Houdini99/WatchSync.git
+git clone https://github.com/CinderChoir/WatchSync.git
 cd WatchSync
 cp frontend/src/components/Privacy.example.ts frontend/src/components/Privacy.local.ts
 $EDITOR frontend/src/components/Privacy.local.ts   # REQUIRED: your name + contact email
